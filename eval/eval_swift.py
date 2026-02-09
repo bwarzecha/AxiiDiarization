@@ -129,13 +129,21 @@ def compute_der(ref_segments: list[Segment], hyp_segments: list[Segment]) -> dic
     }
 
 
-def save_results(results: list[dict], path: Path):
-    """Save evaluation results to JSON."""
+def save_results(results: list[dict], path: Path, merge: bool = False):
+    """Save evaluation results to JSON. If merge=True, update existing file per-file."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    existing_files = {}
+    if merge and path.exists():
+        existing = json.loads(path.read_text())
+        existing_files = existing.get("files", {})
+
+    existing_files.update({r["file_id"]: r for r in results})
+
+    all_ders = [f["der_pct"] for f in existing_files.values()]
     payload = {
         "timestamp": datetime.now().isoformat(),
-        "mean_der": sum(r["der_pct"] for r in results) / len(results),
-        "files": {r["file_id"]: r for r in results},
+        "mean_der": sum(all_ders) / len(all_ders) if all_ders else 0,
+        "files": existing_files,
     }
     path.write_text(json.dumps(payload, indent=2) + "\n")
 
@@ -194,10 +202,16 @@ def print_comparison(results: list[dict], baseline: dict | None):
     print("-" * 100)
     summary = f"\nMean DER: {avg_der:.1f}%  Speaker count correct: {correct}/{n}"
     if has_baseline:
-        bl_mean = baseline["mean_der"]
-        delta = avg_der - bl_mean
-        sign = "+" if delta > 0 else ""
-        summary += f"  (baseline: {bl_mean:.1f}%, delta: {sign}{delta:.1f}%)"
+        # Compute baseline mean only over the files we just ran
+        bl_ders = [
+            baseline["files"][r["file_id"]]["der_pct"]
+            for r in results if r["file_id"] in baseline["files"]
+        ]
+        if bl_ders:
+            bl_mean = sum(bl_ders) / len(bl_ders)
+            delta = avg_der - bl_mean
+            sign = "+" if delta > 0 else ""
+            summary += f"  (baseline: {bl_mean:.1f}%, delta: {sign}{delta:.1f}%)"
     print(summary)
     print(f"Target: < 11.8% (Python baseline: 9.8%)")
     print("=" * 100)
@@ -272,7 +286,7 @@ def main():
     print(f"\nResults saved to {LATEST_FILE}")
 
     if args.save_baseline:
-        save_results(results, BASELINE_FILE)
+        save_results(results, BASELINE_FILE, merge=True)
         print(f"Baseline saved to {BASELINE_FILE}")
     elif baseline is None:
         print("No baseline found. Run with --save-baseline to set one.")
