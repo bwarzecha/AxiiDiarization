@@ -90,7 +90,9 @@ eval/
 
 ## Evaluation
 
-Run the DER benchmark against 7 VoxConverse test files:
+Place 7 VoxConverse test files (`.wav` + `.rttm`) into `TestData/{simple,medium,hard}/`. These are gitignored due to size.
+
+Run the DER benchmark:
 
 ```bash
 # Run all 7 files (~8 min with Release build)
@@ -117,13 +119,13 @@ When a baseline exists, the output shows per-file DER deltas so you can see the 
 | File | Category | Python DER | Swift DER | Speakers (pred/gt) |
 |------|----------|-----------|-----------|-------------------|
 | akthc | simple | 7.9% | 7.3% | 2/2 |
-| ampme | simple | 7.4% | 6.9% | 3/3 |
+| ampme | simple | 7.4% | 7.3% | 4/3 |
 | afjiv | medium | 17.4% | 18.7% | 7/5 |
 | aisvi | medium | 6.2% | 6.3% | 9/8 |
-| cjfer | hard | 12.8% | 12.2% | 17/15 |
-| ldnro | hard | 7.2% | 15.8% | 13/15 |
-| wewoz | hard | 9.4% | 11.8% | 11/12 |
-| **Mean** | | **9.8%** | **11.3%** | |
+| cjfer | hard | 12.8% | 13.0% | 21/15 |
+| ldnro | hard | 7.2% | 6.7% | 18/15 |
+| wewoz | hard | 9.4% | 11.2% | 12/12 |
+| **Mean** | | **9.8%** | **10.1%** | |
 
 ## Validation (per-component)
 

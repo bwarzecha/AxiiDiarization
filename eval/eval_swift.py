@@ -24,7 +24,7 @@ from dataclasses import dataclass
 CLI = ".build/xcode/Build/Products/Release/DiarCLI"
 SEG_WEIGHTS = "Models/segmentation_pyannet.safetensors"
 EMB_WEIGHTS = "Models/wespeaker_resnet34.safetensors"
-TEST_DATA = Path("/Users/bartosz/dev/diarization-model/swift-cli/TestData")
+TEST_DATA = Path(__file__).resolve().parent.parent / "TestData"
 RESULTS_DIR = Path("eval_results")
 BASELINE_FILE = RESULTS_DIR / "baseline.json"
 LATEST_FILE = RESULTS_DIR / "latest.json"

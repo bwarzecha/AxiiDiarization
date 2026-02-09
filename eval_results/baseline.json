@@ -1,0 +1,97 @@
+{
+  "timestamp": "2025-02-09T17:30:00",
+  "mean_der": 11.285714285714286,
+  "files": {
+    "akthc": {
+      "file_id": "akthc",
+      "category": "simple",
+      "gt_speakers": 2,
+      "hyp_speakers": 2,
+      "time": 17.7,
+      "ref_speech_sec": 108.0,
+      "missed_pct": 0.0,
+      "false_alarm_pct": 7.1,
+      "confusion_pct": 0.2,
+      "accuracy_pct": 99.8,
+      "der_pct": 7.3
+    },
+    "ampme": {
+      "file_id": "ampme",
+      "category": "simple",
+      "gt_speakers": 3,
+      "hyp_speakers": 3,
+      "time": 23.4,
+      "ref_speech_sec": 0,
+      "missed_pct": 0.3,
+      "false_alarm_pct": 6.6,
+      "confusion_pct": 0.0,
+      "accuracy_pct": 99.7,
+      "der_pct": 6.9
+    },
+    "afjiv": {
+      "file_id": "afjiv",
+      "category": "medium",
+      "gt_speakers": 5,
+      "hyp_speakers": 7,
+      "time": 23.5,
+      "ref_speech_sec": 0,
+      "missed_pct": 0.0,
+      "false_alarm_pct": 18.7,
+      "confusion_pct": 0.0,
+      "accuracy_pct": 100.0,
+      "der_pct": 18.7
+    },
+    "aisvi": {
+      "file_id": "aisvi",
+      "category": "medium",
+      "gt_speakers": 8,
+      "hyp_speakers": 9,
+      "time": 77.0,
+      "ref_speech_sec": 0,
+      "missed_pct": 0.0,
+      "false_alarm_pct": 5.7,
+      "confusion_pct": 0.6,
+      "accuracy_pct": 99.4,
+      "der_pct": 6.3
+    },
+    "cjfer": {
+      "file_id": "cjfer",
+      "category": "hard",
+      "gt_speakers": 15,
+      "hyp_speakers": 17,
+      "time": 126.5,
+      "ref_speech_sec": 0,
+      "missed_pct": 0.3,
+      "false_alarm_pct": 3.8,
+      "confusion_pct": 8.1,
+      "accuracy_pct": 91.5,
+      "der_pct": 12.2
+    },
+    "ldnro": {
+      "file_id": "ldnro",
+      "category": "hard",
+      "gt_speakers": 15,
+      "hyp_speakers": 13,
+      "time": 213.9,
+      "ref_speech_sec": 0,
+      "missed_pct": 0.0,
+      "false_alarm_pct": 3.4,
+      "confusion_pct": 12.4,
+      "accuracy_pct": 87.6,
+      "der_pct": 15.8
+    },
+    "wewoz": {
+      "file_id": "wewoz",
+      "category": "hard",
+      "gt_speakers": 12,
+      "hyp_speakers": 11,
+      "time": 22.1,
+      "ref_speech_sec": 0,
+      "missed_pct": 0.0,
+      "false_alarm_pct": 6.2,
+      "confusion_pct": 5.7,
+      "accuracy_pct": 94.3,
+      "der_pct": 11.8
+    }
+  }
+}
