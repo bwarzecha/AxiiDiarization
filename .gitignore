@@ -1,0 +1,12 @@
+.build/
+.swiftpm/
+Models/*.safetensors
+TestData/
+*.xcodeproj
+xcuserdata/
+DerivedData/
+.DS_Store
+.venv/
+__pycache__/
+.claude/
+eval_results/latest.json

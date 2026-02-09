@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Evaluate Swift diarization pipeline against VoxConverse ground truth.
+
+Saves results to eval_results/ for comparison across runs.
+
+Usage (from project root):
+    python3 eval/eval_swift.py                       # Run all files
+    python3 eval/eval_swift.py --category simple     # Quick check (2 files, ~40s)
+    python3 eval/eval_swift.py --category medium     # Medium complexity (2 files)
+    python3 eval/eval_swift.py --category hard       # Hard files only (3 files)
+    python3 eval/eval_swift.py --files akthc,ampme   # Specific file(s) only
+    python3 eval/eval_swift.py --save-baseline       # Save results as baseline
+"""
+import argparse
+import json
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from dataclasses import dataclass
+
+CLI = ".build/xcode/Build/Products/Release/DiarCLI"
+SEG_WEIGHTS = "Models/segmentation_pyannet.safetensors"
+EMB_WEIGHTS = "Models/wespeaker_resnet34.safetensors"
+TEST_DATA = Path("/Users/bartosz/dev/diarization-model/swift-cli/TestData")
+RESULTS_DIR = Path("eval_results")
+BASELINE_FILE = RESULTS_DIR / "baseline.json"
+LATEST_FILE = RESULTS_DIR / "latest.json"
+
+
+@dataclass
+class Segment:
+    start: float
+    end: float
+    speaker: str
+
+
+def load_rttm(rttm_path: Path) -> list[Segment]:
+    segments = []
+    for line in rttm_path.read_text().strip().split("\n"):
+        if not line.startswith("SPEAKER"):
+            continue
+        parts = line.split()
+        start = float(parts[3])
+        duration = float(parts[4])
+        speaker = parts[7]
+        segments.append(Segment(start=start, end=start + duration, speaker=speaker))
+    return sorted(segments, key=lambda s: s.start)
+
+
+def run_swift(wav_path: Path) -> list[Segment]:
+    result = subprocess.run(
+        [CLI, "run", str(wav_path),
+         "--seg-weights", SEG_WEIGHTS,
+         "--emb-weights", EMB_WEIGHTS],
+        capture_output=True, text=True, timeout=600,
+    )
+    segments = []
+    for line in result.stdout.split("\n"):
+        m = re.match(r"\s+(SPEAKER_\d+): ([\d.]+)s - ([\d.]+)s", line)
+        if m:
+            segments.append(Segment(
+                start=float(m.group(2)),
+                end=float(m.group(3)),
+                speaker=m.group(1),
+            ))
+    return segments
+
+
+def compute_der(ref_segments: list[Segment], hyp_segments: list[Segment]) -> dict:
+    resolution = 0.1
+    max_time = max(
+        max((s.end for s in ref_segments), default=0),
+        max((s.end for s in hyp_segments), default=0),
+    )
+    num_frames = int(max_time / resolution) + 1
+
+    ref_speakers = [None] * num_frames
+    hyp_speakers = [None] * num_frames
+
+    for seg in ref_segments:
+        for i in range(int(seg.start / resolution), min(int(seg.end / resolution), num_frames)):
+            ref_speakers[i] = seg.speaker
+
+    for seg in hyp_segments:
+        for i in range(int(seg.start / resolution), min(int(seg.end / resolution), num_frames)):
+            hyp_speakers[i] = seg.speaker
+
+    overlap_matrix = {}
+    for r, h in zip(ref_speakers, hyp_speakers):
+        if r is not None and h is not None:
+            overlap_matrix[(r, h)] = overlap_matrix.get((r, h), 0) + 1
+
+    mapping = {}
+    assigned_hyp = set()
+    pairs = sorted(overlap_matrix.items(), key=lambda x: -x[1])
+    for (ref_spk, hyp_spk), count in pairs:
+        if ref_spk not in mapping and hyp_spk not in assigned_hyp:
+            mapping[ref_spk] = hyp_spk
+            assigned_hyp.add(hyp_spk)
+
+    ref_speech = sum(1 for r in ref_speakers if r is not None)
+    missed = 0
+    false_alarm = 0
+    confusion = 0
+    correct = 0
+
+    for r, h in zip(ref_speakers, hyp_speakers):
+        if r is not None and h is None:
+            missed += 1
+        elif r is None and h is not None:
+            false_alarm += 1
+        elif r is not None and h is not None:
+            if mapping.get(r) == h:
+                correct += 1
+            else:
+                confusion += 1
+
+    der = ((missed + false_alarm + confusion) / ref_speech * 100) if ref_speech > 0 else 0
+    return {
+        "ref_speech_sec": ref_speech * resolution,
+        "missed_pct": (missed / ref_speech * 100) if ref_speech > 0 else 0,
+        "false_alarm_pct": (false_alarm / ref_speech * 100) if ref_speech > 0 else 0,
+        "confusion_pct": (confusion / ref_speech * 100) if ref_speech > 0 else 0,
+        "accuracy_pct": (correct / ref_speech * 100) if ref_speech > 0 else 0,
+        "der_pct": der,
+    }
+
+
+def save_results(results: list[dict], path: Path):
+    """Save evaluation results to JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "timestamp": datetime.now().isoformat(),
+        "mean_der": sum(r["der_pct"] for r in results) / len(results),
+        "files": {r["file_id"]: r for r in results},
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n")
+
+
+def load_results(path: Path) -> dict | None:
+    """Load previously saved results."""
+    if not path.exists():
+        return None
+    return json.loads(path.read_text())
+
+
+def print_comparison(results: list[dict], baseline: dict | None):
+    """Print results table with optional baseline comparison."""
+    print("\n" + "=" * 100)
+    print("SWIFT DIARIZATION PIPELINE vs VOXCONVERSE GROUND TRUTH")
+    print("=" * 100)
+
+    has_baseline = baseline is not None
+    if has_baseline:
+        header = (
+            f"{'ID':<8} {'Cat':<7} {'GT':>3} {'Pred':>4} "
+            f"{'Missed':>8} {'FA':>8} {'Confus':>8} "
+            f"{'DER':>8} {'Baseline':>9} {'Delta':>7} {'Time':>6}"
+        )
+    else:
+        header = (
+            f"{'ID':<8} {'Cat':<7} {'GT':>3} {'Pred':>4} "
+            f"{'Missed':>8} {'FA':>8} {'Confus':>8} "
+            f"{'DER':>8} {'Acc':>8} {'Time':>6}"
+        )
+
+    print(f"\n{header}")
+    print("-" * 100)
+
+    for r in results:
+        fid = r["file_id"]
+        base_row = (
+            f"{fid:<8} {r['category']:<7} {r['gt_speakers']:>3} {r['hyp_speakers']:>4} "
+            f"{r['missed_pct']:>7.1f}% {r['false_alarm_pct']:>7.1f}% "
+            f"{r['confusion_pct']:>7.1f}% {r['der_pct']:>7.1f}%"
+        )
+        if has_baseline and fid in baseline["files"]:
+            bl_der = baseline["files"][fid]["der_pct"]
+            delta = r["der_pct"] - bl_der
+            sign = "+" if delta > 0 else ""
+            print(f"{base_row} {bl_der:>8.1f}% {sign}{delta:>6.1f}% {r['time']:>5.1f}s")
+        elif has_baseline:
+            print(f"{base_row} {'n/a':>9} {'':>7} {r['time']:>5.1f}s")
+        else:
+            print(f"{base_row} {r['accuracy_pct']:>7.1f}% {r['time']:>5.1f}s")
+
+    n = len(results)
+    avg_der = sum(r["der_pct"] for r in results) / n
+    correct = sum(1 for r in results if r["hyp_speakers"] == r["gt_speakers"])
+
+    print("-" * 100)
+    summary = f"\nMean DER: {avg_der:.1f}%  Speaker count correct: {correct}/{n}"
+    if has_baseline:
+        bl_mean = baseline["mean_der"]
+        delta = avg_der - bl_mean
+        sign = "+" if delta > 0 else ""
+        summary += f"  (baseline: {bl_mean:.1f}%, delta: {sign}{delta:.1f}%)"
+    print(summary)
+    print(f"Target: < 11.8% (Python baseline: 9.8%)")
+    print("=" * 100)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Evaluate Swift diarization pipeline")
+    parser.add_argument("--category", type=str, default=None,
+                        choices=["simple", "medium", "hard"],
+                        help="Run only files from this category")
+    parser.add_argument("--files", type=str, default=None,
+                        help="Comma-separated file IDs (default: all)")
+    parser.add_argument("--save-baseline", action="store_true",
+                        help="Save current results as the baseline for future comparison")
+    args = parser.parse_args()
+
+    categories = [args.category] if args.category else ["simple", "medium", "hard"]
+    test_files = []
+    for category in categories:
+        cat_dir = TEST_DATA / category
+        if not cat_dir.exists():
+            continue
+        for wav in sorted(cat_dir.glob("*.wav")):
+            rttm = cat_dir / f"{wav.stem}.rttm"
+            if rttm.exists():
+                test_files.append((wav, rttm, category))
+
+    if args.files:
+        file_ids = set(args.files.split(","))
+        test_files = [(w, r, c) for w, r, c in test_files if w.stem in file_ids]
+
+    if not test_files:
+        print("No test files found")
+        sys.exit(1)
+
+    print(f"Evaluating Swift pipeline on {len(test_files)} VoxConverse files\n")
+
+    results = []
+    for wav_path, rttm_path, category in test_files:
+        print(f"  [{category}] {wav_path.stem}...", end=" ", flush=True)
+        t0 = time.time()
+
+        hyp_segments = run_swift(wav_path)
+        gt_segments = load_rttm(rttm_path)
+
+        gt_speakers = len(set(s.speaker for s in gt_segments))
+        hyp_speakers = len(set(s.speaker for s in hyp_segments))
+
+        metrics = compute_der(gt_segments, hyp_segments)
+        elapsed = time.time() - t0
+
+        der = metrics["der_pct"]
+        print(f"DER={der:.1f}%  speakers={hyp_speakers}/{gt_speakers}  ({elapsed:.1f}s)")
+
+        results.append({
+            "file_id": wav_path.stem,
+            "category": category,
+            "gt_speakers": gt_speakers,
+            "hyp_speakers": hyp_speakers,
+            "time": round(elapsed, 1),
+            **metrics,
+        })
+
+    # Load baseline for comparison
+    baseline = load_results(BASELINE_FILE)
+
+    # Print comparison table
+    print_comparison(results, baseline)
+
+    # Save results
+    save_results(results, LATEST_FILE)
+    print(f"\nResults saved to {LATEST_FILE}")
+
+    if args.save_baseline:
+        save_results(results, BASELINE_FILE)
+        print(f"Baseline saved to {BASELINE_FILE}")
+    elif baseline is None:
+        print("No baseline found. Run with --save-baseline to set one.")
+
+
+if __name__ == "__main__":
+    main()
