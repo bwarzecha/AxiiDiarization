@@ -63,11 +63,8 @@ public class PyanNet: Module {
     }
 
     public func callAsFunction(_ waveform: MLXArray) -> MLXArray {
-        // SincNet: (B, 1, samples) -> (B, 60, T)
+        // SincNet: (B, 1, samples) -> (B, T, 60)
         var x = sincnet(waveform)
-
-        // Permute for LSTM: (B, 60, T) -> (B, T, 60)
-        x = transposed(x, axes: [0, 2, 1])
 
         // BiLSTM: (B, T, 60) -> (B, T, 256)
         x = lstm(x)

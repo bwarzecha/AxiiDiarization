@@ -29,6 +29,13 @@ private let clusteringThreshold: Float = 0.5
 private let minActiveRatio: Float = 0.2
 private let minSegmentDuration: Double = 0.1
 
+/// Post-ResNet time dimension: 3 stride-2 Conv2d layers each halve time.
+private func postConvTime(_ t: Int) -> Int {
+    var t = t
+    for _ in 0..<3 { t = (t - 1) / 2 + 1 }
+    return t
+}
+
 // MARK: - Pipeline
 
 public class DiarizationPipeline {
@@ -41,6 +48,17 @@ public class DiarizationPipeline {
         self.embModel = ResNet34Embedding()
         try WeightLoader.load(path: segWeightsPath, into: segModel)
         try WeightLoader.load(path: embWeightsPath, into: embModel)
+
+        // Inference mode: use stored running stats in BatchNorm
+        segModel.train(false)
+        embModel.train(false)
+
+        // Cap Metal buffer cache to avoid unbounded growth (default = 1.5x system RAM)
+        Memory.cacheLimit = 4 * 1024 * 1024 * 1024  // 4 GB
+
+        // Precompute sinc filters now that weights are loaded
+        segModel.sincnet.sincfb.precomputeFilters()
+
     }
 
     func log(_ message: String) {
@@ -118,30 +136,61 @@ public class DiarizationPipeline {
     func segmentChunks(audio: [Float]) -> [ChunkData] {
         let windowSamples = Int(windowDuration * Double(sampleRate))
         let stepSamples = Int(windowDuration * stepRatio * Double(sampleRate))
-        var chunks = [ChunkData]()
 
+        // 1. Collect all chunk offsets
+        var offsets = [Int]()
         var offset = 0
         while offset < audio.count {
-            var chunkAudio = [Float](repeating: 0, count: windowSamples)
-            let end = min(offset + windowSamples, audio.count)
-            for i in offset..<end { chunkAudio[i - offset] = audio[i] }
+            offsets.append(offset)
+            offset += stepSamples
+        }
+        let numChunks = offsets.count
+        guard numChunks > 0 else { return [] }
 
-            let waveform = MLXArray(chunkAudio).reshaped([1, 1, windowSamples])
-            let logits = segModel(waveform)
-            eval(logits)
+        // 2. Build batched waveform tensor (single flat array, memcpy per chunk)
+        var batchAudio = [Float](repeating: 0, count: numChunks * windowSamples)
+        for (ci, off) in offsets.enumerated() {
+            let end = min(off + windowSamples, audio.count)
+            let copyCount = end - off
+            batchAudio.withUnsafeMutableBufferPointer { dst in
+                audio.withUnsafeBufferPointer { src in
+                    dst.baseAddress!.advanced(by: ci * windowSamples)
+                        .update(from: src.baseAddress!.advanced(by: off), count: copyCount)
+                }
+            }
+        }
 
-            let logitsNp = logits[0]  // (T, 7)
-            let speakerProbs = PowersetMapping.decode(logitsNp)  // (T, 3)
-            let binarized = PowersetMapping.binarize(speakerProbs)
-            eval(speakerProbs, binarized)
+        // 3. Single batched model call
+        let waveform = MLXArray(batchAudio).reshaped([numChunks, 1, windowSamples])
+        let logits = segModel(waveform)  // (numChunks, T, 7)
 
-            // Convert to Swift arrays
-            let numFrames = speakerProbs.shape[0]
+        // 4. Decode and binarize all chunks (no eval between model and decode)
+        var allProbs = [MLXArray]()
+        var allBin = [MLXArray]()
+        for ci in 0..<numChunks {
+            let chunkLogits = logits[ci]  // (T, 7) - slicing is lazy
+            let probs = PowersetMapping.decode(chunkLogits)
+            let bin = PowersetMapping.binarize(probs)
+            allProbs.append(probs)
+            allBin.append(bin)
+        }
+
+        // 5. Single eval for everything
+        eval(allProbs + allBin)
+
+        // 6. Reclaim seg model buffers. Cap cache so embedding batches don't re-bloat.
+        Memory.cacheLimit = 1 * 1024 * 1024 * 1024  // 1 GB
+        Memory.clearCache()
+
+        // 7. Convert to Swift arrays
+        var chunks = [ChunkData]()
+        for ci in 0..<numChunks {
+            let numFrames = allProbs[ci].shape[0]
+            let spFlat: [Float] = allProbs[ci].reshaped([-1]).asArray(Float.self)
+            let binFlat: [Float] = allBin[ci].reshaped([-1]).asArray(Float.self)
+
             var probsArr = [[Float]](repeating: [Float](repeating: 0, count: numLocalSpeakers), count: numFrames)
             var binArr = [[Float]](repeating: [Float](repeating: 0, count: numLocalSpeakers), count: numFrames)
-
-            let spFlat: [Float] = speakerProbs.reshaped([-1]).asArray(Float.self)
-            let binFlat: [Float] = binarized.reshaped([-1]).asArray(Float.self)
             for f in 0..<numFrames {
                 for s in 0..<numLocalSpeakers {
                     probsArr[f][s] = spFlat[f * numLocalSpeakers + s]
@@ -149,11 +198,7 @@ public class DiarizationPipeline {
                 }
             }
 
-            chunks.append(ChunkData(
-                offsetSamples: offset, probs: probsArr, binarized: binArr
-            ))
-
-            offset += stepSamples
+            chunks.append(ChunkData(offsetSamples: offsets[ci], probs: probsArr, binarized: binArr))
         }
 
         return chunks
@@ -196,6 +241,15 @@ public class DiarizationPipeline {
             repeating: [([Float])?](repeating: nil, count: numLocalSpeakers), count: nChunks
         )
 
+        // 1. Collect metadata with CPU-side audio (no MLXArrays yet)
+        struct EmbMeta {
+            let chunkIdx: Int
+            let speakerIdx: Int
+            let activeAudio: [Float]  // CPU-only, no GPU allocation
+            let numFrames: Int
+        }
+
+        var metas = [EmbMeta]()
         for (c, chunk) in chunks.enumerated() {
             let end = min(chunk.offsetSamples + windowSamples, audio.count)
             let chunkAudio = Array(audio[chunk.offsetSamples..<end])
@@ -214,13 +268,54 @@ public class DiarizationPipeline {
                     activeAudio += [Float](repeating: 0, count: minSamples - activeAudio.count)
                 }
 
-                let fbank = FBank.computeCentered(MLXArray(activeAudio))
-                let emb = embModel(fbank)
-                eval(emb)
+                // Pre-compute frame count from audio length (matches FBank.compute formula)
+                let numFrames = max(0, (activeAudio.count - 400) / 160 + 1)
+                metas.append(EmbMeta(
+                    chunkIdx: c, speakerIdx: s,
+                    activeAudio: activeAudio, numFrames: numFrames
+                ))
+            }
+        }
 
-                let embArray: [Float] = emb[0].asArray(Float.self)
-                embeddings[c][s] = embArray
-                valid[c][s] = true
+        guard !metas.isEmpty else { return (embeddings, valid) }
+
+        // 2. Sort by frame count for efficient batching (minimizes padding waste)
+        let sortedIdx = metas.indices.sorted { metas[$0].numFrames < metas[$1].numFrames }
+
+        // 3. Batched inference with masked TSTP pooling.
+        //    Fbanks computed on-demand per batch to bound GPU memory.
+        let batchSize = 64
+
+        for start in stride(from: 0, to: sortedIdx.count, by: batchSize) {
+            let bEnd = min(start + batchSize, sortedIdx.count)
+            let batchIndices = Array(sortedIdx[start..<bEnd])
+            let maxT = metas[batchIndices.last!].numFrames
+
+            var paddedFBs = [MLXArray]()
+            var lengths = [Int32]()
+            for idx in batchIndices {
+                let fbank = FBank.computeCentered(MLXArray(metas[idx].activeAudio))
+                let fb = fbank[0]  // (T, 80) — remove batch dim
+                let pad = maxT - metas[idx].numFrames
+                if pad > 0 {
+                    paddedFBs.append(MLX.padded(fb, widths: [[0, pad], 0] as [IntOrPair]))
+                } else {
+                    paddedFBs.append(fb)
+                }
+                lengths.append(Int32(postConvTime(metas[idx].numFrames)))
+            }
+
+            let batchFB = concatenated(
+                paddedFBs.map { expandedDimensions($0, axis: 0) }, axis: 0
+            )  // (B, maxT, 80)
+            let emb = embModel(batchFB, lengths: MLXArray(lengths))  // (B, 256)
+            eval(emb)
+
+            // Convert to Swift arrays immediately to free GPU memory
+            for (i, origIdx) in batchIndices.enumerated() {
+                let meta = metas[origIdx]
+                embeddings[meta.chunkIdx][meta.speakerIdx] = emb[i].asArray(Float.self)
+                valid[meta.chunkIdx][meta.speakerIdx] = true
             }
         }
 

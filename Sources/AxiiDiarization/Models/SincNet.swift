@@ -1,6 +1,6 @@
 // SincNet: Learnable sinc filterbank frontend for PyanNet.
 // ParamSincFB -> Conv1d -> Conv1d, each with pool + norm + activation.
-// Input: (B, 1, samples) raw waveform -> Output: (B, 60, T) features.
+// Input: (B, 1, samples) raw waveform -> Output: (B, T, 60) features.
 
 import MLX
 import MLXNN
@@ -24,6 +24,9 @@ public class ParamSincFB: Module {
     // Non-learnable buffers
     let windowBuffer: MLXArray
     let nBuffer: MLXArray
+
+    /// Cached precomputed filters (set after weight loading)
+    var cachedFilters: MLXArray?
 
     public init(
         nFilters: Int = 80, kernelSize: Int = 251, stride: Int = 10,
@@ -56,27 +59,29 @@ public class ParamSincFB: Module {
         self.nBuffer = MLXArray(nVals).reshaped([1, halfKernel])
     }
 
-    public func callAsFunction(_ waveform: MLXArray) -> MLXArray {
-        // Compute filter cutoff frequencies
-        let low = minLowHz + abs(lowHz)  // (40, 1)
+    /// Precompute and cache sinc filters. Call after loading weights.
+    func precomputeFilters() {
+        cachedFilters = computeFilters()
+        eval(cachedFilters!)
+    }
+
+    private func computeFilters() -> MLXArray {
+        let low = minLowHz + abs(lowHz)
         let high = clip(
             low + minBandHz + abs(bandHz),
             min: MLXArray(Float(0)),
             max: MLXArray(sampleRate / 2.0)
-        )  // (40, 1)
-        let band = squeezed(high - low, axis: 1)  // (40,)
+        )
+        let band = squeezed(high - low, axis: 1)
 
-        // Construct sinc bandpass filters
-        let ftLow = matmul(low, nBuffer)    // (40, 125)
-        let ftHigh = matmul(high, nBuffer)  // (40, 125)
+        let ftLow = matmul(low, nBuffer)
+        let ftHigh = matmul(high, nBuffer)
 
-        // Even (cosine) filters
         let bpLeft = ((sin(ftHigh) - sin(ftLow)) / (nBuffer / 2)) * windowBuffer
-        let bpCenter = 2 * expandedDimensions(band, axis: 1)  // (40, 1)
+        let bpCenter = 2 * expandedDimensions(band, axis: 1)
         let revIdx = MLXArray(Array(Swift.stride(from: Int32(halfKernel - 1), through: 0, by: -1)))
-        let bpRight = bpLeft.take(revIdx, axis: 1)  // flip time
+        let bpRight = bpLeft.take(revIdx, axis: 1)
 
-        // Odd (sine) filters
         let bpLeftOdd = ((cos(ftLow) - cos(ftHigh)) / (nBuffer / 2)) * windowBuffer
         let bpCenterOdd = MLXArray.zeros([cutoff, 1])
         let bpRightOdd = -bpLeftOdd.take(revIdx, axis: 1)
@@ -84,21 +89,22 @@ public class ParamSincFB: Module {
         var bandPassCos = concatenated([bpLeft, bpCenter, bpRight], axis: 1)
         var bandPassSin = concatenated([bpLeftOdd, bpCenterOdd, bpRightOdd], axis: 1)
 
-        // Normalize
-        let bandExpanded = 2 * expandedDimensions(band, axis: 1)  // (40, 1)
+        let bandExpanded = 2 * expandedDimensions(band, axis: 1)
         bandPassCos = bandPassCos / bandExpanded
         bandPassSin = bandPassSin / bandExpanded
 
-        // Stack cos and sin: (80, 251)
         var filters = concatenated([bandPassCos, bandPassSin], axis: 0)
-        // MLX Conv1d weight shape: (outChannels, kW, inChannels)
         filters = expandedDimensions(filters, axis: -1)  // (80, 251, 1)
+        return filters
+    }
+
+    public func callAsFunction(_ waveform: MLXArray) -> MLXArray {
+        let filters = cachedFilters ?? computeFilters()
 
         // Input: (B, 1, samples) -> transpose to (B, samples, 1) for MLX conv1d
         let x = transposed(waveform, axes: [0, 2, 1])
         let out = conv1d(x, filters, stride: convStride)  // (B, T, 80)
-        // Transpose back to (B, 80, T)
-        return transposed(out, axes: [0, 2, 1])
+        return out  // (B, T, 80) -- no final transpose
     }
 }
 
@@ -125,52 +131,42 @@ public class SincNet: Module {
     }
 
     public func callAsFunction(_ waveform: MLXArray) -> MLXArray {
-        // InstanceNorm on raw waveform: (B, 1, samples) -> (B, samples, 1) for MLX
+        // InstanceNorm on raw waveform: (B, 1, samples) -> (B, samples, 1)
         var x = transposed(waveform, axes: [0, 2, 1])
         x = wav_norm(x)
         x = transposed(x, axes: [0, 2, 1])  // back to (B, 1, samples)
 
-        // Layer 0: SincFB + abs + pool + norm + activation
-        x = sincfb(x)              // (B, 80, T)
+        // Layer 0: SincFB outputs (B, T, 80) -- stay in (B, T, C) from here
+        x = sincfb(x)              // (B, T, 80)
         x = abs(x)
         x = SincNet.maxPool1d(x, kernel: 3)
-        x = transposed(x, axes: [0, 2, 1])  // (B, T, 80) for InstanceNorm
         x = norm0(x)
-        x = transposed(x, axes: [0, 2, 1])  // (B, 80, T)
         x = leakyRelu(x)
 
-        // Layer 1: Conv1d + pool + norm + activation
-        x = transposed(x, axes: [0, 2, 1])  // (B, T, 80) for Conv1d
-        x = conv1(x)                         // (B, T-4, 60)
-        x = transposed(x, axes: [0, 2, 1])  // (B, 60, T-4)
+        // Layer 1: Conv1d + pool + norm + activation (all (B, T, C))
+        x = conv1(x)
         x = SincNet.maxPool1d(x, kernel: 3)
-        x = transposed(x, axes: [0, 2, 1])
         x = norm1(x)
-        x = transposed(x, axes: [0, 2, 1])
         x = leakyRelu(x)
 
-        // Layer 2: Conv1d + pool + norm + activation
-        x = transposed(x, axes: [0, 2, 1])
+        // Layer 2: Conv1d + pool + norm + activation (all (B, T, C))
         x = conv2(x)
-        x = transposed(x, axes: [0, 2, 1])
         x = SincNet.maxPool1d(x, kernel: 3)
-        x = transposed(x, axes: [0, 2, 1])
         x = norm2(x)
-        x = transposed(x, axes: [0, 2, 1])
         x = leakyRelu(x)
 
-        return x  // (B, 60, T_out)
+        return x  // (B, T_out, 60)
     }
 
-    /// Max pool over last dim. x: (B, C, T) -> (B, C, T//kernel)
+    /// Max pool over time dimension. x: (B, T, C) -> (B, T//kernel, C)
     static func maxPool1d(_ x: MLXArray, kernel: Int) -> MLXArray {
         let shape = x.shape
         let B = shape[0]
-        let C = shape[1]
-        let T = shape[2]
+        let T = shape[1]
+        let C = shape[2]
         let tTrimmed = (T / kernel) * kernel
-        let trimmed = x[0..., 0..., 0..<tTrimmed]
-        let reshaped = trimmed.reshaped([B, C, tTrimmed / kernel, kernel])
-        return reshaped.max(axis: -1)
+        let trimmed = x[0..., 0..<tTrimmed, 0...]
+        let reshaped = trimmed.reshaped([B, tTrimmed / kernel, kernel, C])
+        return reshaped.max(axis: 2)
     }
 }

@@ -90,7 +90,7 @@ public class ResNet34Embedding: Module {
         self.seg_1 = Linear(poolOutDim, embedDim)
     }
 
-    public func callAsFunction(_ fbank: MLXArray) -> MLXArray {
+    public func callAsFunction(_ fbank: MLXArray, lengths: MLXArray? = nil) -> MLXArray {
         // (B, T, F) -> (B, F, T) -> (B, F, T, 1) NHWC with C=1
         var x = transposed(fbank, axes: [0, 2, 1])
         x = expandedDimensions(x, axis: -1)
@@ -116,10 +116,26 @@ public class ResNet34Embedding: Module {
         x = x.reshaped([batch, time, channels * freq])  // (B, time, 2560)
 
         // Statistics pooling: mean + std over time
-        let meanVal = mean(x, axis: 1)  // (B, 2560)
-        let variance = MLX.variance(x, axis: 1)
-        let stdVal = sqrt(variance + 1e-7)  // (B, 2560)
-        let stats = concatenated([meanVal, stdVal], axis: 1)  // (B, 5120)
+        let stats: MLXArray
+        if let lengths = lengths {
+            // Masked TSTP: exclude padded time steps from statistics
+            let timeIdx = MLXArray(Array(0..<Int32(time)))  // (time,)
+            let mask = timeIdx .< expandedDimensions(lengths, axis: 1)  // (B, time)
+            let maskF = expandedDimensions(mask.asType(.float32), axis: 2)  // (B, time, 1)
+            let lens = expandedDimensions(lengths.asType(.float32), axis: 1)  // (B, 1)
+
+            let maskedSum = sum(x * maskF, axis: 1)  // (B, 2560)
+            let meanVal = maskedSum / lens
+            let diff = x - expandedDimensions(meanVal, axis: 1)
+            let maskedVarSum = sum(diff * diff * maskF, axis: 1)  // (B, 2560)
+            let stdVal = sqrt(maskedVarSum / lens + 1e-7)
+            stats = concatenated([meanVal, stdVal], axis: 1)  // (B, 5120)
+        } else {
+            let meanVal = mean(x, axis: 1)  // (B, 2560)
+            let variance = MLX.variance(x, axis: 1)
+            let stdVal = sqrt(variance + 1e-7)  // (B, 2560)
+            stats = concatenated([meanVal, stdVal], axis: 1)  // (B, 5120)
+        }
 
         return seg_1(stats)  // (B, 256)
     }

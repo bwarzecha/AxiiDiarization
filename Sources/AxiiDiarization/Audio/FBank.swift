@@ -2,7 +2,7 @@
 // Matches pyannote's WeSpeaker defaults:
 //   16kHz, 80 mel bins, 25ms frames, 10ms shift, preemphasis 0.97
 
-import MLX
+@preconcurrency import MLX
 import MLXFFT
 import Foundation
 
@@ -14,63 +14,67 @@ public struct FBank {
     public static let preemphasis: Float = 0.97
     public static let lowFreq: Float = 20.0
 
+    // Derived constants (computed once from the statics above)
+    private static let frameLength: Int = Int(Float(sampleRate) * frameLengthMs / 1000.0)  // 400
+    private static let frameShiftSamples: Int = Int(Float(sampleRate) * frameShiftMs / 1000.0)  // 160
+    private static let fftSize: Int = {
+        var size = 1
+        while size < frameLength { size *= 2 }
+        return size  // 512
+    }()
+
+    private static let hammingWindow: MLXArray = {
+        let n = MLXArray((0..<frameLength).map { Float($0) })
+        return 0.54 - 0.46 * cos(2 * Float.pi * n / Float(frameLength - 1))
+    }()
+
+    private static let frameOffsets: MLXArray =
+        MLXArray((0..<frameLength).map { Int32($0) })
+
+    private static let cachedMelFilters: MLXArray = {
+        let nyquist = Float(sampleRate) / 2.0
+        return kaldiMelFilterbank(
+            numMelBins: numMelBins, fftSize: fftSize,
+            sampleRate: sampleRate, lowFreq: lowFreq, highFreq: nyquist
+        )
+    }()
+
     /// Compute mel filterbank features matching Kaldi/torchaudio.
     /// - Parameter waveform: (samples,) float32 audio at 16kHz
     /// - Returns: (numFrames, 80) float32 log-mel features
     public static func compute(_ waveform: MLXArray) -> MLXArray {
         let scaled = waveform * Float(1 << 15)
 
-        let frameLength = Int(Float(sampleRate) * frameLengthMs / 1000.0)  // 400
-        let frameShift = Int(Float(sampleRate) * frameShiftMs / 1000.0)    // 160
-
-        var fftSize = 1
-        while fftSize < frameLength { fftSize *= 2 }  // 512
-
         let numSamples = scaled.shape[0]
-        let numFrames = max(0, (numSamples - frameLength) / frameShift + 1)
+        let numFrames = max(0, (numSamples - frameLength) / frameShiftSamples + 1)
         guard numFrames > 0 else {
             return MLXArray.zeros([0, numMelBins])
         }
 
-        // Hamming window
-        let n = MLXArray(Array(0..<frameLength).map { Float($0) })
-        let window = 0.54 - 0.46 * cos(2 * Float.pi * n / Float(frameLength - 1))
-
-        // Build mel filterbank matrix
-        let nyquist = Float(sampleRate) / 2.0
-        let melFilters = kaldiMelFilterbank(
-            numMelBins: numMelBins, fftSize: fftSize,
-            sampleRate: sampleRate, lowFreq: lowFreq, highFreq: nyquist
-        )
-
         // Extract frames using stride tricks
-        let indices = MLXArray(Array(0..<numFrames).map { $0 * frameShift })
-        let offsets = MLXArray(Array(0..<frameLength).map { $0 })
+        let indices = MLXArray((0..<numFrames).map { Int32($0 * frameShiftSamples) })
         // frameIndices: (numFrames, frameLength)
-        let frameIndices = expandedDimensions(indices, axis: 1) + expandedDimensions(offsets, axis: 0)
+        let frameIndices = expandedDimensions(indices, axis: 1) + expandedDimensions(frameOffsets, axis: 0)
         var frames = scaled[frameIndices]  // (numFrames, frameLength)
 
-        // Preemphasis: frame[0] -= preemph * frame[0], frame[n] -= preemph * frame[n-1]
+        // Preemphasis
         let firstSample = frames[0..., 0..<1]
         let restOriginal = frames[0..., 1...]
         let restPrevious = frames[0..., 0..<(frameLength - 1)]
-        let preemphFirst = firstSample - FBank.preemphasis * firstSample
-        let preemphRest = restOriginal - FBank.preemphasis * restPrevious
-        frames = concatenated([preemphFirst, preemphRest], axis: 1)
+        frames = concatenated([
+            firstSample - preemphasis * firstSample,
+            restOriginal - preemphasis * restPrevious
+        ], axis: 1)
 
-        // Apply window
-        frames = frames * window
-
-        // FFT -> power spectrum (skip DC, take bins 1..fftSize/2)
+        // Apply window + FFT -> power spectrum
+        frames = frames * hammingWindow
         let padded = MLX.padded(frames, widths: [0, [0, fftSize - frameLength]] as [IntOrPair])
         let spectrum = MLXFFT.rfft(padded)  // (numFrames, fftSize/2 + 1)
         let specNoDC = spectrum[0..., 1..<(fftSize / 2 + 1)]  // (numFrames, fftSize/2)
         let powerSpectrum = abs(specNoDC) ** 2
 
-        // Apply mel filterbank: (numFrames, fftSize/2) @ (fftSize/2, numMelBins)
-        var melEnergies = matmul(powerSpectrum, melFilters.transposed())
-        // melFilters is (numMelBins, fftSize/2), so transpose for @ to work
-        // Actually: (numFrames, fftSize/2) @ (numMelBins, fftSize/2).T = (numFrames, numMelBins)
+        // Apply mel filterbank: (numFrames, fftSize/2) @ (numMelBins, fftSize/2).T = (numFrames, numMelBins)
+        var melEnergies = matmul(powerSpectrum, cachedMelFilters.transposed())
         melEnergies = MLX.maximum(melEnergies, MLXArray(Float.leastNormalMagnitude))
 
         return log(melEnergies)

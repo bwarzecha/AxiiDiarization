@@ -1,7 +1,7 @@
 // Powerset mapping: 7-class probabilities -> per-speaker activations.
 // Classes: silence, spk0, spk1, spk2, spk0+1, spk0+2, spk1+2
 
-import MLX
+@preconcurrency import MLX
 
 public enum PowersetMapping {
     public static let numLocalSpeakers = 3
@@ -17,22 +17,20 @@ public enum PowersetMapping {
         [1, 2],  // 6: speaker 1 + 2
     ]
 
+    /// Cached mapping matrix (7, 3) -- computed once
+    static let mappingMatrix: MLXArray = {
+        var mapping = [[Float]](repeating: [Float](repeating: 0, count: numLocalSpeakers), count: 7)
+        for (clsIdx, speakers) in classToSpeakers.enumerated() {
+            for spk in speakers { mapping[clsIdx][spk] = 1.0 }
+        }
+        return MLXArray(mapping.flatMap { $0 }).reshaped([7, numLocalSpeakers])
+    }()
+
     /// Convert log-softmax output to per-speaker probabilities.
     /// - Parameter logProbs: (T, 7) log-probabilities
     /// - Returns: (T, 3) per-speaker probabilities
     public static func decode(_ logProbs: MLXArray) -> MLXArray {
         let probs = exp(logProbs)  // (T, 7)
-        let numFrames = probs.shape[0]
-
-        // Build mapping matrix (7, 3): for each class, which speakers are active
-        var mapping = [[Float]](repeating: [Float](repeating: 0, count: numLocalSpeakers), count: 7)
-        for (clsIdx, speakers) in classToSpeakers.enumerated() {
-            for spk in speakers {
-                mapping[clsIdx][spk] = 1.0
-            }
-        }
-        let mappingMatrix = MLXArray(mapping.flatMap { $0 }).reshaped([7, numLocalSpeakers])
-
         // (T, 7) @ (7, 3) = (T, 3)
         return matmul(probs, mappingMatrix)
     }
