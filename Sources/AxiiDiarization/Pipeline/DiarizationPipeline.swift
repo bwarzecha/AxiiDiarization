@@ -42,7 +42,8 @@ public class DiarizationPipeline {
     private let pyannetModel: PyanNet?
     private let sortformerModel: SortformerSegmentation?
 
-    let embModel: ResNet34Embedding
+    private let embModelMLX: ResNet34Embedding?
+    private let embModelCoreML: ResNet34CoreML?
     public var verbose: Bool = false
 
     // Pipeline parameters (differ by backend)
@@ -50,16 +51,18 @@ public class DiarizationPipeline {
     let windowDuration: Double
     let stepRatio: Double
 
-    /// PyanNet pipeline (MLX, 3 local speakers, 10s windows)
+    /// PyanNet pipeline (MLX segmentation + MLX embeddings)
     public init(segWeightsPath: String, embWeightsPath: String) throws {
         self.numLocalSpeakers = 3
         self.windowDuration = 10.0
         self.stepRatio = 0.1
         self.sortformerModel = nil
+        self.embModelCoreML = nil
 
         let segModel = PyanNet()
         self.pyannetModel = segModel
-        self.embModel = ResNet34Embedding()
+        let embModel = ResNet34Embedding()
+        self.embModelMLX = embModel
         try WeightLoader.load(path: segWeightsPath, into: segModel)
         try WeightLoader.load(path: embWeightsPath, into: embModel)
 
@@ -69,17 +72,32 @@ public class DiarizationPipeline {
         segModel.sincnet.sincfb.precomputeFilters()
     }
 
-    /// Sortformer pipeline (CoreML, 4 local speakers, 30s windows)
-    public init(sortformerModelPath: String, embWeightsPath: String) throws {
+    /// Sortformer pipeline (CoreML segmentation, MLX or CoreML embeddings)
+    public init(
+        sortformerModelPath: String,
+        embWeightsPath: String? = nil,
+        embModelPath: String? = nil,
+        windowDuration: Double = 30.0
+    ) throws {
         self.numLocalSpeakers = SortformerSegmentation.numSpeakers
-        self.windowDuration = 30.0
+        self.windowDuration = windowDuration
         self.stepRatio = 0.5
         self.pyannetModel = nil
 
         self.sortformerModel = try SortformerSegmentation(modelPath: sortformerModelPath)
-        self.embModel = ResNet34Embedding()
-        try WeightLoader.load(path: embWeightsPath, into: embModel)
-        embModel.train(false)
+
+        if let coremlPath = embModelPath {
+            self.embModelCoreML = try ResNet34CoreML(modelPath: coremlPath)
+            self.embModelMLX = nil
+        } else if let mlxPath = embWeightsPath {
+            let embModel = ResNet34Embedding()
+            try WeightLoader.load(path: mlxPath, into: embModel)
+            embModel.train(false)
+            self.embModelMLX = embModel
+            self.embModelCoreML = nil
+        } else {
+            throw PipelineError.noEmbeddingModel
+        }
     }
 
     func log(_ message: String) {
@@ -361,38 +379,95 @@ public class DiarizationPipeline {
 
         guard !metas.isEmpty else { return (embeddings, valid) }
 
-        let sortedIdx = metas.indices.sorted { metas[$0].numFrames < metas[$1].numFrames }
-        let batchSize = 64
+        if let coremlEmb = embModelCoreML {
+            // CoreML path: split long audio into 300-frame sub-chunks,
+            // compute embedding per sub-chunk, average for stability.
+            let modelFrames = 300   // CoreML model's fixed input size (~3s)
+            let minChunkFrames = 50 // minimum usable sub-chunk (~0.5s)
 
-        for start in stride(from: 0, to: sortedIdx.count, by: batchSize) {
-            let bEnd = min(start + batchSize, sortedIdx.count)
-            let batchIndices = Array(sortedIdx[start..<bEnd])
-            let maxT = metas[batchIndices.last!].numFrames
+            for meta in metas {
+                let fbank = FBank.computeCentered(MLXArray(meta.activeAudio))
+                eval(fbank)
+                let fbankFlat: [Float] = fbank[0].asArray(Float.self)
+                let totalFrames = meta.numFrames
 
-            var paddedFBs = [MLXArray]()
-            var lengths = [Int32]()
-            for idx in batchIndices {
-                let fbank = FBank.computeCentered(MLXArray(metas[idx].activeAudio))
-                let fb = fbank[0]  // (T, 80)
-                let pad = maxT - metas[idx].numFrames
-                if pad > 0 {
-                    paddedFBs.append(MLX.padded(fb, widths: [[0, pad], 0] as [IntOrPair]))
-                } else {
-                    paddedFBs.append(fb)
+                guard totalFrames >= minChunkFrames else { continue }
+
+                // Split into sub-chunks, compute embedding per sub-chunk
+                var subEmbeddings = [[Float]]()
+                var frameOffset = 0
+                while frameOffset < totalFrames {
+                    let remaining = totalFrames - frameOffset
+                    // If remainder < full chunk + minimum, take it all as one
+                    let chunkLen = (remaining <= modelFrames + minChunkFrames) ? remaining : modelFrames
+                    guard chunkLen >= minChunkFrames else { break }
+
+                    let startIdx = frameOffset * 80
+                    let endIdx = min((frameOffset + chunkLen) * 80, fbankFlat.count)
+                    let subFbank = Array(fbankFlat[startIdx..<endIdx])
+
+                    do {
+                        let emb = try coremlEmb.predict(
+                            melFeatures: subFbank, melFrameCount: chunkLen
+                        )
+                        subEmbeddings.append(emb)
+                    } catch {
+                        log("CoreML embedding error: \(error)")
+                    }
+
+                    frameOffset += modelFrames
                 }
-                lengths.append(Int32(postConvTime(metas[idx].numFrames)))
-            }
 
-            let batchFB = concatenated(
-                paddedFBs.map { expandedDimensions($0, axis: 0) }, axis: 0
-            )
-            let emb = embModel(batchFB, lengths: MLXArray(lengths))
-            eval(emb)
+                guard !subEmbeddings.isEmpty else { continue }
 
-            for (i, origIdx) in batchIndices.enumerated() {
-                let meta = metas[origIdx]
-                embeddings[meta.chunkIdx][meta.speakerIdx] = emb[i].asArray(Float.self)
+                // Average sub-chunk embeddings
+                let dim = subEmbeddings[0].count
+                var avgEmb = [Float](repeating: 0, count: dim)
+                for emb in subEmbeddings {
+                    for d in 0..<dim { avgEmb[d] += emb[d] }
+                }
+                let scale = 1.0 / Float(subEmbeddings.count)
+                embeddings[meta.chunkIdx][meta.speakerIdx] = avgEmb.map { $0 * scale }
                 valid[meta.chunkIdx][meta.speakerIdx] = true
+                if verbose && subEmbeddings.count > 1 {
+                    log("  emb c[\(meta.chunkIdx)]s[\(meta.speakerIdx)]: \(totalFrames) frames -> \(subEmbeddings.count) sub-chunks")
+                }
+            }
+        } else if let mlxEmb = embModelMLX {
+            // MLX path: batched inference
+            let sortedIdx = metas.indices.sorted { metas[$0].numFrames < metas[$1].numFrames }
+            let batchSize = 64
+
+            for start in stride(from: 0, to: sortedIdx.count, by: batchSize) {
+                let bEnd = min(start + batchSize, sortedIdx.count)
+                let batchIndices = Array(sortedIdx[start..<bEnd])
+                let maxT = metas[batchIndices.last!].numFrames
+
+                var paddedFBs = [MLXArray]()
+                var lengths = [Int32]()
+                for idx in batchIndices {
+                    let fbank = FBank.computeCentered(MLXArray(metas[idx].activeAudio))
+                    let fb = fbank[0]  // (T, 80)
+                    let pad = maxT - metas[idx].numFrames
+                    if pad > 0 {
+                        paddedFBs.append(MLX.padded(fb, widths: [[0, pad], 0] as [IntOrPair]))
+                    } else {
+                        paddedFBs.append(fb)
+                    }
+                    lengths.append(Int32(postConvTime(metas[idx].numFrames)))
+                }
+
+                let batchFB = concatenated(
+                    paddedFBs.map { expandedDimensions($0, axis: 0) }, axis: 0
+                )
+                let emb = mlxEmb(batchFB, lengths: MLXArray(lengths))
+                eval(emb)
+
+                for (i, origIdx) in batchIndices.enumerated() {
+                    let meta = metas[origIdx]
+                    embeddings[meta.chunkIdx][meta.speakerIdx] = emb[i].asArray(Float.self)
+                    valid[meta.chunkIdx][meta.speakerIdx] = true
+                }
             }
         }
 
@@ -590,5 +665,16 @@ public class DiarizationPipeline {
         }
 
         return segments.sorted { $0.start < $1.start }
+    }
+}
+
+enum PipelineError: Error, LocalizedError {
+    case noEmbeddingModel
+
+    var errorDescription: String? {
+        switch self {
+        case .noEmbeddingModel:
+            return "Either embWeightsPath or embModelPath must be provided"
+        }
     }
 }

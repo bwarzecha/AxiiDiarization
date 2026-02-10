@@ -51,11 +51,21 @@ def load_rttm(rttm_path: Path) -> list[Segment]:
     return sorted(segments, key=lambda s: s.start)
 
 
-def run_swift(wav_path: Path, pipeline: str = "pyannet") -> list[Segment]:
+EMB_MODEL = "Models/wespeaker_resnet34.mlpackage"
+
+
+def run_swift(wav_path: Path, pipeline: str = "pyannet",
+              emb_model: str | None = None,
+              window_duration: float | None = None) -> list[Segment]:
     if pipeline == "sortformer":
         cmd = [CLI, "run", str(wav_path),
-               "--sortformer-model", SORTFORMER_MODEL,
-               "--emb-weights", EMB_WEIGHTS]
+               "--sortformer-model", SORTFORMER_MODEL]
+        if emb_model:
+            cmd += ["--emb-model", emb_model]
+        else:
+            cmd += ["--emb-weights", EMB_WEIGHTS]
+        if window_duration is not None:
+            cmd += ["--window-duration", str(window_duration)]
     else:
         cmd = [CLI, "run", str(wav_path),
                "--seg-weights", SEG_WEIGHTS,
@@ -233,6 +243,11 @@ def main():
     parser.add_argument("--pipeline", type=str, default="pyannet",
                         choices=["pyannet", "sortformer"],
                         help="Segmentation backend (default: pyannet)")
+    parser.add_argument("--emb-model", type=str, default=None,
+                        help="Path to CoreML embedding model (.mlpackage). "
+                             "If provided with --pipeline sortformer, uses CoreML for embeddings.")
+    parser.add_argument("--window-duration", type=float, default=None,
+                        help="Sortformer sliding window duration in seconds (default: 30)")
     parser.add_argument("--save-baseline", action="store_true",
                         help="Save current results as the baseline for future comparison")
     args = parser.parse_args()
@@ -263,7 +278,9 @@ def main():
         print(f"  [{category}] {wav_path.stem}...", end=" ", flush=True)
         t0 = time.time()
 
-        hyp_segments = run_swift(wav_path, pipeline=args.pipeline)
+        hyp_segments = run_swift(wav_path, pipeline=args.pipeline,
+                                  emb_model=args.emb_model,
+                                  window_duration=args.window_duration)
         gt_segments = load_rttm(rttm_path)
 
         gt_speakers = len(set(s.speaker for s in gt_segments))

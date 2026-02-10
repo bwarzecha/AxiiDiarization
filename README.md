@@ -35,7 +35,9 @@ xcodebuild -scheme DiarCLI -derivedDataPath .build/xcode -destination 'platform=
 
 `swift build` will compile but the binary will crash at runtime with "Failed to load the default metallib".
 
-## Weight Conversion (one-time)
+## Model Conversion (one-time)
+
+### MLX Weights
 
 Convert PyTorch `.npz` weights to `.safetensors` for mlx-swift:
 
@@ -44,24 +46,46 @@ Convert PyTorch `.npz` weights to `.safetensors` for mlx-swift:
 ```
 
 This creates:
-- `Models/wespeaker_resnet34.safetensors` (ResNet34 speaker embeddings)
+- `Models/wespeaker_resnet34.safetensors` (ResNet34 speaker embeddings, MLX backend)
 - `Models/segmentation_pyannet.safetensors` (PyanNet segmentation)
 
 Source weights are read from `/Users/bartosz/dev/diarization-model/poc/003_mlx_embeddings/reference_data/`.
+
+### CoreML Models
+
+Convert ResNet34 embeddings to CoreML for Apple Neural Engine:
+
+```bash
+.venv/bin/python3 eval/convert_resnet34_coreml.py
+```
+
+This creates `Models/wespeaker_resnet34.mlpackage`. The conversion verifies numerical equivalence (cosine sim > 0.999 vs PyTorch).
 
 ## Usage
 
 ```bash
 CLI=.build/xcode/Build/Products/Release/DiarCLI
 
-# Extract 256-dim speaker embedding
+# Extract 256-dim speaker embedding (MLX backend)
 $CLI embed <audio.wav> --weights Models/wespeaker_resnet34.safetensors
+
+# Extract embedding with CoreML (Apple Neural Engine)
+$CLI embed <audio.wav> --emb-model Models/wespeaker_resnet34.mlpackage
+
+# Extract raw embedding as space-separated floats (for scripting)
+$CLI embed <audio.wav> --raw
 
 # Run segmentation model (per-frame speaker activity)
 $CLI segment <audio.wav> --weights Models/segmentation_pyannet.safetensors
 
-# Full diarization pipeline
+# Full diarization pipeline (PyanNet segmentation + MLX embeddings)
 $CLI run <audio.wav> --seg-weights Models/segmentation_pyannet.safetensors --emb-weights Models/wespeaker_resnet34.safetensors
+
+# Sortformer pipeline with CoreML embeddings (recommended)
+$CLI run <audio.wav> --sortformer-model Models/sortformer_4spk.mlpackage --emb-model Models/wespeaker_resnet34.mlpackage
+
+# Sortformer with custom window duration (default: 30s)
+$CLI run <audio.wav> --sortformer-model Models/sortformer_4spk.mlpackage --window-duration 15
 ```
 
 Audio must be 16kHz mono 16-bit PCM WAV.
@@ -71,7 +95,9 @@ Audio must be 16kHz mono 16-bit PCM WAV.
 ```
 Sources/AxiiDiarization/
   Audio/FBank.swift              Kaldi-compatible mel filterbank (80 bins)
-  Models/WeSpeakerResNet.swift   ResNet34 + TSTP pooling -> 256-dim embeddings
+  Models/WeSpeakerResNet.swift   ResNet34 + TSTP pooling -> 256-dim embeddings (MLX)
+  Models/ResNet34CoreML.swift    ResNet34 CoreML wrapper (Apple Neural Engine)
+  Models/SortformerSegmentation.swift  Sortformer CoreML segmentation
   Models/SincNet.swift           Learnable sinc filterbank frontend
   Models/PyanNet.swift           BiLSTM x4 -> 7-class segmentation
   Pipeline/DiarizationPipeline.swift  Full pipeline orchestration
@@ -84,7 +110,11 @@ Sources/DiarCLI/
 
 eval/
   eval_swift.py                  DER benchmark against VoxConverse
+  eval_embeddings.py             Within-recording embedding quality (EER)
+  eval_cross_recording.py        Cross-recording speaker ID with AMI corpus
   convert_weights.py             PyTorch .npz -> .safetensors conversion
+  convert_resnet34_coreml.py     ResNet34 -> CoreML conversion
+  convert_sortformer_coreml.py   Sortformer -> CoreML conversion
   requirements.txt               Python dependencies
 ```
 
@@ -92,45 +122,53 @@ eval/
 
 Place 7 VoxConverse test files (`.wav` + `.rttm`) into `TestData/{simple,medium,hard}/`. These are gitignored due to size.
 
-Run the DER benchmark:
+### DER Benchmark
 
 ```bash
-# Run all 7 files (~8 min with Release build)
+# PyanNet backend (all 7 files, ~8 min)
 .venv/bin/python3 eval/eval_swift.py
 
-# Quick smoke test — simple category only (~40s)
+# Sortformer backend with CoreML embeddings
+.venv/bin/python3 eval/eval_swift.py --pipeline sortformer --emb-model Models/wespeaker_resnet34.mlpackage
+
+# Sortformer with 15s window (recommended)
+.venv/bin/python3 eval/eval_swift.py --pipeline sortformer --emb-model Models/wespeaker_resnet34.mlpackage --window-duration 15
+
+# Quick smoke test, specific files, save baseline
 .venv/bin/python3 eval/eval_swift.py --category simple
-
-# By category
-.venv/bin/python3 eval/eval_swift.py --category medium
-.venv/bin/python3 eval/eval_swift.py --category hard
-
-# Specific file(s) only
 .venv/bin/python3 eval/eval_swift.py --files akthc,ampme
-
-# Save current results as baseline for future comparison
 .venv/bin/python3 eval/eval_swift.py --save-baseline
 ```
 
-When a baseline exists, the output shows per-file DER deltas so you can see the impact of changes.
+**Results (Sortformer 15s window, CoreML embeddings):**
 
-**Results (Swift Release vs Python baseline):**
+| File | Category | DER | Speakers (pred/gt) |
+|------|----------|-----|-------------------|
+| akthc | simple | 3.7% | 2/2 |
+| ampme | simple | 5.3% | 4/4 |
+| afjiv | medium | 3.2% | 5/5 |
+| aisvi | medium | 10.2% | 7/8 |
+| cjfer | hard | 8.2% | 13/15 |
+| ldnro | hard | 7.2% | 15/15 |
+| wewoz | hard | 7.0% | 10/12 |
+| **Mean** | | **6.4%** | |
 
-| File | Category | Python DER | Swift DER | Speakers (pred/gt) |
-|------|----------|-----------|-----------|-------------------|
-| akthc | simple | 7.9% | 7.3% | 2/2 |
-| ampme | simple | 7.4% | 7.3% | 4/3 |
-| afjiv | medium | 17.4% | 18.7% | 7/5 |
-| aisvi | medium | 6.2% | 6.3% | 9/8 |
-| cjfer | hard | 12.8% | 13.0% | 21/15 |
-| ldnro | hard | 7.2% | 6.7% | 18/15 |
-| wewoz | hard | 9.4% | 11.2% | 12/12 |
-| **Mean** | | **9.8%** | **10.1%** | |
+Previous baselines: PyanNet Swift 10.1%, Python 9.8%.
 
-## Validation (per-component)
+### Embedding Quality
 
-Test with VoxConverse `akthc.wav` (2 speakers, 1.9 min):
+```bash
+# Within-recording speaker verification (EER)
+python3 eval/eval_embeddings.py
 
-- **Phase 1**: `embed` -> cosine similarity > 0.999 vs Python embedding
-- **Phase 2**: `segment` -> frame probabilities match Python (< 1e-4 diff)
-- **Phase 3**: `run` -> DER within 2% of Python pipeline (target < 11.8%)
+# Cross-recording speaker identification (AMI corpus)
+python3 eval/eval_cross_recording.py --max-groups 10
+```
+
+| Metric | Value | Notes |
+|--------|-------|-------|
+| Within-recording EER | 1.89% | 40 speakers, 400K+ pairs |
+| Cross-recording identification | 94.8% | 41 speakers, 10 meeting groups, 480 tests |
+| Mean profile stability | 0.71 | Cosine sim of same speaker across meetings |
+
+The cross-recording evaluation uses the AMI Meeting Corpus Mix-Headset audio (all microphones mixed), representing a worst case for speaker separation. The script loads actual participant IDs from `meetings.xml` to handle label inconsistencies across meetings.

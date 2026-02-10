@@ -25,30 +25,47 @@ struct Embed: ParsableCommand {
     @Argument(help: "Path to WAV audio file (16kHz mono)")
     var audioPath: String
 
-    @Option(name: .long, help: "Path to ResNet34 weights (.safetensors)")
+    @Option(name: .long, help: "Path to ResNet34 weights (.safetensors) for MLX backend")
     var weights: String = "Models/wespeaker_resnet34.safetensors"
+
+    @Option(name: .long, help: "Path to ResNet34 CoreML model (.mlpackage). If provided, uses CoreML instead of MLX.")
+    var embModel: String?
+
+    @Flag(name: .long, help: "Output raw embedding as space-separated floats (for scripting)")
+    var raw: Bool = false
 
     func run() throws {
         let audio = try loadAudio(path: audioPath)
-        print("Loaded audio: \(audio.count) samples (\(String(format: "%.1f", Double(audio.count) / 16000.0))s)")
-
-        let model = ResNet34Embedding()
-        try WeightLoader.load(path: weights, into: model)
+        if !raw {
+            print("Loaded audio: \(audio.count) samples (\(String(format: "%.1f", Double(audio.count) / 16000.0))s)")
+        }
 
         let fbank = FBank.computeCentered(MLXArray(audio))
         eval(fbank)
-        print("FBank shape: \(fbank.shape)")
 
-        let embedding = model(fbank)
-        eval(embedding)
+        let values: [Float]
+        if let coremlPath = embModel {
+            let coreml = try ResNet34CoreML(modelPath: coremlPath)
+            let fbankFlat: [Float] = fbank[0].asArray(Float.self)
+            let numFrames = fbank.shape[1]
+            values = try coreml.predict(melFeatures: fbankFlat, melFrameCount: numFrames)
+        } else {
+            let model = ResNet34Embedding()
+            try WeightLoader.load(path: weights, into: model)
+            let embedding = model(fbank)
+            eval(embedding)
+            values = embedding[0].asArray(Float.self)
+        }
 
-        let values: [Float] = embedding[0].asArray(Float.self)
-        print("Embedding (\(values.count)-dim):")
-        let formatted = values.prefix(10).map { String(format: "%.6f", $0) }.joined(separator: ", ")
-        print("  [\(formatted), ...]")
-
-        let norm = sqrt(values.reduce(0) { $0 + $1 * $1 })
-        print("  L2 norm: \(String(format: "%.6f", norm))")
+        if raw {
+            print(values.map { String(format: "%.8f", $0) }.joined(separator: " "))
+        } else {
+            print("Embedding (\(values.count)-dim):")
+            let formatted = values.prefix(10).map { String(format: "%.6f", $0) }.joined(separator: ", ")
+            print("  [\(formatted), ...]")
+            let norm = sqrt(values.reduce(0) { $0 + $1 * $1 })
+            print("  L2 norm: \(String(format: "%.6f", norm))")
+        }
     }
 }
 
@@ -121,8 +138,14 @@ struct Run: ParsableCommand {
     @Option(name: .long, help: "Path to Sortformer CoreML model (.mlpackage). If provided, uses Sortformer instead of PyanNet.")
     var sortformerModel: String?
 
-    @Option(name: .long, help: "Path to embedding weights")
+    @Option(name: .long, help: "Path to embedding weights (.safetensors) for MLX backend")
     var embWeights: String = "Models/wespeaker_resnet34.safetensors"
+
+    @Option(name: .long, help: "Path to ResNet34 CoreML model (.mlpackage). If provided, uses CoreML for embeddings.")
+    var embModel: String?
+
+    @Option(name: .long, help: "Sortformer sliding window duration in seconds (default: 30)")
+    var windowDuration: Double = 30.0
 
     @Flag(name: .long, help: "Print detailed debug info for each pipeline stage")
     var verbose: Bool = false
@@ -134,9 +157,18 @@ struct Run: ParsableCommand {
 
         let pipeline: DiarizationPipeline
         if let sfPath = sortformerModel {
-            print("Using Sortformer backend (CoreML)")
+            let embInfo: String
+            if embModel != nil {
+                embInfo = "CoreML"
+            } else {
+                embInfo = "MLX"
+            }
+            print("Using Sortformer backend (CoreML seg, \(embInfo) emb, window=\(String(format: "%.0f", windowDuration))s)")
             pipeline = try DiarizationPipeline(
-                sortformerModelPath: sfPath, embWeightsPath: embWeights
+                sortformerModelPath: sfPath,
+                embWeightsPath: embModel == nil ? embWeights : nil,
+                embModelPath: embModel,
+                windowDuration: windowDuration
             )
         } else {
             print("Using PyanNet backend (MLX)")
