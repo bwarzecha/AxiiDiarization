@@ -23,6 +23,7 @@ from dataclasses import dataclass
 
 CLI = ".build/xcode/Build/Products/Release/DiarCLI"
 SEG_WEIGHTS = "Models/segmentation_pyannet.safetensors"
+SORTFORMER_MODEL = "Models/sortformer_4spk.mlpackage"
 EMB_WEIGHTS = "Models/wespeaker_resnet34.safetensors"
 TEST_DATA = Path(__file__).resolve().parent.parent / "TestData"
 RESULTS_DIR = Path("eval_results")
@@ -50,12 +51,17 @@ def load_rttm(rttm_path: Path) -> list[Segment]:
     return sorted(segments, key=lambda s: s.start)
 
 
-def run_swift(wav_path: Path) -> list[Segment]:
+def run_swift(wav_path: Path, pipeline: str = "pyannet") -> list[Segment]:
+    if pipeline == "sortformer":
+        cmd = [CLI, "run", str(wav_path),
+               "--sortformer-model", SORTFORMER_MODEL,
+               "--emb-weights", EMB_WEIGHTS]
+    else:
+        cmd = [CLI, "run", str(wav_path),
+               "--seg-weights", SEG_WEIGHTS,
+               "--emb-weights", EMB_WEIGHTS]
     result = subprocess.run(
-        [CLI, "run", str(wav_path),
-         "--seg-weights", SEG_WEIGHTS,
-         "--emb-weights", EMB_WEIGHTS],
-        capture_output=True, text=True, timeout=600,
+        cmd, capture_output=True, text=True, timeout=600,
     )
     segments = []
     for line in result.stdout.split("\n"):
@@ -224,6 +230,9 @@ def main():
                         help="Run only files from this category")
     parser.add_argument("--files", type=str, default=None,
                         help="Comma-separated file IDs (default: all)")
+    parser.add_argument("--pipeline", type=str, default="pyannet",
+                        choices=["pyannet", "sortformer"],
+                        help="Segmentation backend (default: pyannet)")
     parser.add_argument("--save-baseline", action="store_true",
                         help="Save current results as the baseline for future comparison")
     args = parser.parse_args()
@@ -247,14 +256,14 @@ def main():
         print("No test files found")
         sys.exit(1)
 
-    print(f"Evaluating Swift pipeline on {len(test_files)} VoxConverse files\n")
+    print(f"Evaluating Swift pipeline ({args.pipeline}) on {len(test_files)} VoxConverse files\n")
 
     results = []
     for wav_path, rttm_path, category in test_files:
         print(f"  [{category}] {wav_path.stem}...", end=" ", flush=True)
         t0 = time.time()
 
-        hyp_segments = run_swift(wav_path)
+        hyp_segments = run_swift(wav_path, pipeline=args.pipeline)
         gt_segments = load_rttm(rttm_path)
 
         gt_speakers = len(set(s.speaker for s in gt_segments))

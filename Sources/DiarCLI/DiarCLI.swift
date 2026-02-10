@@ -115,8 +115,11 @@ struct Run: ParsableCommand {
     @Argument(help: "Path to WAV audio file (16kHz mono)")
     var audioPath: String
 
-    @Option(name: .long, help: "Path to segmentation weights")
+    @Option(name: .long, help: "Path to PyanNet segmentation weights (default backend)")
     var segWeights: String = "Models/segmentation_pyannet.safetensors"
+
+    @Option(name: .long, help: "Path to Sortformer CoreML model (.mlpackage). If provided, uses Sortformer instead of PyanNet.")
+    var sortformerModel: String?
 
     @Option(name: .long, help: "Path to embedding weights")
     var embWeights: String = "Models/wespeaker_resnet34.safetensors"
@@ -129,9 +132,18 @@ struct Run: ParsableCommand {
         let duration = Double(audio.count) / 16000.0
         print("Loaded audio: \(audio.count) samples (\(String(format: "%.1f", duration))s)")
 
-        let pipeline = try DiarizationPipeline(
-            segWeightsPath: segWeights, embWeightsPath: embWeights
-        )
+        let pipeline: DiarizationPipeline
+        if let sfPath = sortformerModel {
+            print("Using Sortformer backend (CoreML)")
+            pipeline = try DiarizationPipeline(
+                sortformerModelPath: sfPath, embWeightsPath: embWeights
+            )
+        } else {
+            print("Using PyanNet backend (MLX)")
+            pipeline = try DiarizationPipeline(
+                segWeightsPath: segWeights, embWeightsPath: embWeights
+            )
+        }
         pipeline.verbose = verbose
 
         let segments = pipeline.run(audio: audio)

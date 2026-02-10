@@ -1,5 +1,6 @@
 // Full speaker diarization pipeline.
 // Sliding window segmentation -> embedding extraction -> clustering -> reconstruction.
+// Supports both PyanNet (MLX) and Sortformer (CoreML) segmentation backends.
 
 import MLX
 import MLXNN
@@ -15,19 +16,17 @@ public struct DiarizationSegment: Sendable {
 
 struct ChunkData {
     let offsetSamples: Int
-    let probs: [[Float]]       // (numFrames, 3) speaker probabilities
-    let binarized: [[Float]]   // (numFrames, 3) binary activations
+    let probs: [[Float]]       // (numFrames, numLocalSpeakers) speaker probabilities
+    let binarized: [[Float]]   // (numFrames, numLocalSpeakers) binary activations
 }
 
 // MARK: - Constants
 
-private let numLocalSpeakers = 3
-private let windowDuration: Double = 10.0
-private let stepRatio: Double = 0.1
 private let sampleRate = 16000
 private let clusteringThreshold: Float = 0.5
 private let minActiveRatio: Float = 0.2
 private let minSegmentDuration: Double = 0.1
+private let sigmoidThreshold: Float = 0.5
 
 /// Post-ResNet time dimension: 3 stride-2 Conv2d layers each halve time.
 private func postConvTime(_ t: Int) -> Int {
@@ -39,26 +38,48 @@ private func postConvTime(_ t: Int) -> Int {
 // MARK: - Pipeline
 
 public class DiarizationPipeline {
-    let segModel: PyanNet
+    // Segmentation backend (one or the other)
+    private let pyannetModel: PyanNet?
+    private let sortformerModel: SortformerSegmentation?
+
     let embModel: ResNet34Embedding
     public var verbose: Bool = false
 
+    // Pipeline parameters (differ by backend)
+    let numLocalSpeakers: Int
+    let windowDuration: Double
+    let stepRatio: Double
+
+    /// PyanNet pipeline (MLX, 3 local speakers, 10s windows)
     public init(segWeightsPath: String, embWeightsPath: String) throws {
-        self.segModel = PyanNet()
+        self.numLocalSpeakers = 3
+        self.windowDuration = 10.0
+        self.stepRatio = 0.1
+        self.sortformerModel = nil
+
+        let segModel = PyanNet()
+        self.pyannetModel = segModel
         self.embModel = ResNet34Embedding()
         try WeightLoader.load(path: segWeightsPath, into: segModel)
         try WeightLoader.load(path: embWeightsPath, into: embModel)
 
-        // Inference mode: use stored running stats in BatchNorm
         segModel.train(false)
         embModel.train(false)
-
-        // Cap Metal buffer cache to avoid unbounded growth (default = 1.5x system RAM)
-        Memory.cacheLimit = 4 * 1024 * 1024 * 1024  // 4 GB
-
-        // Precompute sinc filters now that weights are loaded
+        Memory.cacheLimit = 4 * 1024 * 1024 * 1024
         segModel.sincnet.sincfb.precomputeFilters()
+    }
 
+    /// Sortformer pipeline (CoreML, 4 local speakers, 30s windows)
+    public init(sortformerModelPath: String, embWeightsPath: String) throws {
+        self.numLocalSpeakers = SortformerSegmentation.numSpeakers
+        self.windowDuration = 30.0
+        self.stepRatio = 0.5
+        self.pyannetModel = nil
+
+        self.sortformerModel = try SortformerSegmentation(modelPath: sortformerModelPath)
+        self.embModel = ResNet34Embedding()
+        try WeightLoader.load(path: embWeightsPath, into: embModel)
+        embModel.train(false)
     }
 
     func log(_ message: String) {
@@ -69,14 +90,18 @@ public class DiarizationPipeline {
         let duration = Double(audio.count) / Double(sampleRate)
 
         // Step 1: Per-chunk segmentation
-        let chunks = segmentChunks(audio: audio)
+        let chunks: [ChunkData]
+        if sortformerModel != nil {
+            chunks = segmentChunksSortformer(audio: audio)
+        } else {
+            chunks = segmentChunksPyanNet(audio: audio)
+        }
         guard let first = chunks.first else { return [] }
 
         let framesPerChunk = first.probs.count
         let frameShift = windowDuration / Double(framesPerChunk)
         log("Step 1: \(chunks.count) chunks, \(framesPerChunk) frames/chunk, frameShift=\(String(format: "%.4f", frameShift))s")
 
-        // Log per-chunk speaker activity summary
         if verbose {
             for (i, chunk) in chunks.enumerated() {
                 let meanAct = (0..<numLocalSpeakers).map { s in
@@ -85,7 +110,6 @@ public class DiarizationPipeline {
                 let maxAct = meanAct.max() ?? 0
                 let activeCount = meanAct.filter { $0 >= minActiveRatio }.count
                 let timeS = String(format: "%.1f", Double(chunk.offsetSamples) / Double(sampleRate))
-                // Show all chunks - concise one-line format
                 let actStr = meanAct.map { String(format: "%.2f", $0) }.joined(separator: ",")
                 log("  c[\(i)] t=\(timeS)s act=[\(actStr)] nActive=\(activeCount)")
             }
@@ -131,13 +155,14 @@ public class DiarizationPipeline {
         return segments
     }
 
-    // MARK: - Segmentation
+    // MARK: - Segmentation (PyanNet)
 
-    func segmentChunks(audio: [Float]) -> [ChunkData] {
+    func segmentChunksPyanNet(audio: [Float]) -> [ChunkData] {
+        guard let segModel = pyannetModel else { return [] }
+
         let windowSamples = Int(windowDuration * Double(sampleRate))
         let stepSamples = Int(windowDuration * stepRatio * Double(sampleRate))
 
-        // 1. Collect all chunk offsets
         var offsets = [Int]()
         var offset = 0
         while offset < audio.count {
@@ -147,7 +172,7 @@ public class DiarizationPipeline {
         let numChunks = offsets.count
         guard numChunks > 0 else { return [] }
 
-        // 2. Build batched waveform tensor (single flat array, memcpy per chunk)
+        // Build batched waveform tensor
         var batchAudio = [Float](repeating: 0, count: numChunks * windowSamples)
         for (ci, off) in offsets.enumerated() {
             let end = min(off + windowSamples, audio.count)
@@ -160,29 +185,23 @@ public class DiarizationPipeline {
             }
         }
 
-        // 3. Single batched model call
         let waveform = MLXArray(batchAudio).reshaped([numChunks, 1, windowSamples])
-        let logits = segModel(waveform)  // (numChunks, T, 7)
+        let logits = segModel(waveform)
 
-        // 4. Decode and binarize all chunks (no eval between model and decode)
         var allProbs = [MLXArray]()
         var allBin = [MLXArray]()
         for ci in 0..<numChunks {
-            let chunkLogits = logits[ci]  // (T, 7) - slicing is lazy
+            let chunkLogits = logits[ci]
             let probs = PowersetMapping.decode(chunkLogits)
             let bin = PowersetMapping.binarize(probs)
             allProbs.append(probs)
             allBin.append(bin)
         }
-
-        // 5. Single eval for everything
         eval(allProbs + allBin)
 
-        // 6. Reclaim seg model buffers. Cap cache so embedding batches don't re-bloat.
-        Memory.cacheLimit = 1 * 1024 * 1024 * 1024  // 1 GB
+        Memory.cacheLimit = 1 * 1024 * 1024 * 1024
         Memory.clearCache()
 
-        // 7. Convert to Swift arrays
         var chunks = [ChunkData]()
         for ci in 0..<numChunks {
             let numFrames = allProbs[ci].shape[0]
@@ -197,10 +216,75 @@ public class DiarizationPipeline {
                     binArr[f][s] = binFlat[f * numLocalSpeakers + s]
                 }
             }
-
             chunks.append(ChunkData(offsetSamples: offsets[ci], probs: probsArr, binarized: binArr))
         }
+        return chunks
+    }
 
+    // MARK: - Segmentation (Sortformer)
+
+    func segmentChunksSortformer(audio: [Float]) -> [ChunkData] {
+        guard let sfModel = sortformerModel else { return [] }
+
+        let windowSamples = Int(windowDuration * Double(sampleRate))
+        let stepSamples = Int(windowDuration * stepRatio * Double(sampleRate))
+
+        var offsets = [Int]()
+        var offset = 0
+        while offset < audio.count {
+            offsets.append(offset)
+            offset += stepSamples
+        }
+        guard !offsets.isEmpty else { return [] }
+
+        var chunks = [ChunkData]()
+        var melTime = 0.0
+        var coremlTime = 0.0
+        for off in offsets {
+            let end = min(off + windowSamples, audio.count)
+            let chunkAudio = Array(audio[off..<end])
+
+            // Sortformer process: normalize + mel + CoreML
+            let sigmoids: [[Float]]
+            do {
+                let t0 = CFAbsoluteTimeGetCurrent()
+                let maxVal = chunkAudio.map { abs($0) }.max() ?? 0
+                let normalized = chunkAudio.map { $0 / (maxVal + 1e-05) }
+                let waveform = MLXArray(normalized)
+                let mel = NeMoFBank.compute(waveform)
+                MLX.eval(mel)
+                let melFrameCount = mel.shape[1]
+                let melData: [Float] = mel.asArray(Float.self)
+                let t1 = CFAbsoluteTimeGetCurrent()
+                melTime += t1 - t0
+
+                let (flatProbs, validFrames) = try sfModel.predict(melFeatures: melData, melFrameCount: melFrameCount)
+                let t2 = CFAbsoluteTimeGetCurrent()
+                coremlTime += t2 - t1
+
+                let numFrames = min(validFrames, flatProbs.count / SortformerSegmentation.numSpeakers)
+                sigmoids = (0..<numFrames).map { t in
+                    let offset = t * SortformerSegmentation.numSpeakers
+                    return Array(flatProbs[offset..<(offset + SortformerSegmentation.numSpeakers)])
+                }
+            } catch {
+                log("  Sortformer error for chunk at \(off): \(error)")
+                continue
+            }
+
+            let numFrames = sigmoids.count
+            guard numFrames > 0 else { continue }
+
+            // Binarize sigmoid output at threshold
+            let binarized = sigmoids.map { frame in
+                frame.map { $0 > sigmoidThreshold ? Float(1.0) : Float(0.0) }
+            }
+
+            chunks.append(ChunkData(
+                offsetSamples: off, probs: sigmoids, binarized: binarized
+            ))
+        }
+        log("Sortformer timing: mel=\(String(format: "%.2f", melTime))s coreml=\(String(format: "%.2f", coremlTime))s (\(offsets.count) chunks)")
         return chunks
     }
 
@@ -241,11 +325,10 @@ public class DiarizationPipeline {
             repeating: [([Float])?](repeating: nil, count: numLocalSpeakers), count: nChunks
         )
 
-        // 1. Collect metadata with CPU-side audio (no MLXArrays yet)
         struct EmbMeta {
             let chunkIdx: Int
             let speakerIdx: Int
-            let activeAudio: [Float]  // CPU-only, no GPU allocation
+            let activeAudio: [Float]
             let numFrames: Int
         }
 
@@ -268,7 +351,6 @@ public class DiarizationPipeline {
                     activeAudio += [Float](repeating: 0, count: minSamples - activeAudio.count)
                 }
 
-                // Pre-compute frame count from audio length (matches FBank.compute formula)
                 let numFrames = max(0, (activeAudio.count - 400) / 160 + 1)
                 metas.append(EmbMeta(
                     chunkIdx: c, speakerIdx: s,
@@ -279,11 +361,7 @@ public class DiarizationPipeline {
 
         guard !metas.isEmpty else { return (embeddings, valid) }
 
-        // 2. Sort by frame count for efficient batching (minimizes padding waste)
         let sortedIdx = metas.indices.sorted { metas[$0].numFrames < metas[$1].numFrames }
-
-        // 3. Batched inference with masked TSTP pooling.
-        //    Fbanks computed on-demand per batch to bound GPU memory.
         let batchSize = 64
 
         for start in stride(from: 0, to: sortedIdx.count, by: batchSize) {
@@ -295,7 +373,7 @@ public class DiarizationPipeline {
             var lengths = [Int32]()
             for idx in batchIndices {
                 let fbank = FBank.computeCentered(MLXArray(metas[idx].activeAudio))
-                let fb = fbank[0]  // (T, 80) — remove batch dim
+                let fb = fbank[0]  // (T, 80)
                 let pad = maxT - metas[idx].numFrames
                 if pad > 0 {
                     paddedFBs.append(MLX.padded(fb, widths: [[0, pad], 0] as [IntOrPair]))
@@ -307,11 +385,10 @@ public class DiarizationPipeline {
 
             let batchFB = concatenated(
                 paddedFBs.map { expandedDimensions($0, axis: 0) }, axis: 0
-            )  // (B, maxT, 80)
-            let emb = embModel(batchFB, lengths: MLXArray(lengths))  // (B, 256)
+            )
+            let emb = embModel(batchFB, lengths: MLXArray(lengths))
             eval(emb)
 
-            // Convert to Swift arrays immediately to free GPU memory
             for (i, origIdx) in batchIndices.enumerated() {
                 let meta = metas[origIdx]
                 embeddings[meta.chunkIdx][meta.speakerIdx] = emb[i].asArray(Float.self)
@@ -361,8 +438,6 @@ public class DiarizationPipeline {
 
         let numClusters = (labels.max() ?? -1) + 1
 
-        // Fallback: assign remaining valid-but-unassigned embeddings to nearest centroid
-        // (matches Python pipeline lines 243-257)
         if numClusters > 0 {
             let dim = validEmbs[0].count
             var centroids = [[Float]](repeating: [Float](repeating: 0, count: dim), count: numClusters)
@@ -379,11 +454,9 @@ public class DiarizationPipeline {
             for c in 0..<nChunks {
                 for s in 0..<numLocalSpeakers {
                     if hardClusters[c][s] == -1, let emb = embeddings[c][s] {
-                        // Normalize embedding
                         let norm = sqrt(emb.reduce(0) { $0 + $1 * $1 })
                         let scale = max(norm, Float(1e-8))
                         let normedEmb = emb.map { $0 / scale }
-                        // Find nearest centroid
                         var bestK = 0
                         var bestDist: Float = .greatestFiniteMagnitude
                         for k in 0..<numClusters {
@@ -417,18 +490,19 @@ public class DiarizationPipeline {
 
         for (ci, chunk) in chunks.enumerated() {
             let frameOffset = Int((Double(chunk.offsetSamples) / Double(sampleRate) / frameShift).rounded())
+            let chunkFrames = chunk.probs.count
             var chunkGlobal = [[Double]](
-                repeating: [Double](repeating: 0, count: numClusters), count: framesPerChunk
+                repeating: [Double](repeating: 0, count: numClusters), count: chunkFrames
             )
             for s in 0..<numLocalSpeakers {
                 let k = hardClusters[ci][s]
                 guard k >= 0 else { continue }
-                for f in 0..<framesPerChunk {
+                for f in 0..<chunkFrames {
                     chunkGlobal[f][k] = max(chunkGlobal[f][k], Double(chunk.probs[f][s]))
                 }
             }
 
-            for f in 0..<framesPerChunk {
+            for f in 0..<chunkFrames {
                 let globalIdx = frameOffset + f
                 guard globalIdx < totalFrames else { break }
                 for k in 0..<numClusters {
@@ -438,14 +512,12 @@ public class DiarizationPipeline {
             }
         }
 
-        // Average overlapping windows
         for t in 0..<totalFrames where globalCount[t] > 0 {
             for k in 0..<numClusters {
                 globalSum[t][k] /= globalCount[t]
             }
         }
 
-        // Apply speaker count: keep top-k speakers per frame
         var activations = [[Double]](
             repeating: [Double](repeating: 0, count: numClusters), count: totalFrames
         )

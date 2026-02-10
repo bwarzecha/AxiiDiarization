@@ -1,0 +1,5 @@
+nemo_toolkit[asr]
+torch
+torchaudio
+numpy
+soundfile
