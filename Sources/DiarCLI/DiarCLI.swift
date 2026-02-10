@@ -11,7 +11,7 @@ struct DiarCLI: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "diar-cli",
         abstract: "Speaker diarization CLI using MLX",
-        subcommands: [Embed.self, Segment.self, Run.self]
+        subcommands: [Embed.self, Segment.self, Run.self, Profile.self]
     )
 }
 
@@ -147,6 +147,9 @@ struct Run: ParsableCommand {
     @Option(name: .long, help: "Sortformer sliding window duration in seconds (default: 30)")
     var windowDuration: Double = 30.0
 
+    @Option(name: .long, help: "Path to speaker profiles JSON file for matching")
+    var profiles: String?
+
     @Flag(name: .long, help: "Print detailed debug info for each pipeline stage")
     var verbose: Bool = false
 
@@ -157,12 +160,7 @@ struct Run: ParsableCommand {
 
         let pipeline: DiarizationPipeline
         if let sfPath = sortformerModel {
-            let embInfo: String
-            if embModel != nil {
-                embInfo = "CoreML"
-            } else {
-                embInfo = "MLX"
-            }
+            let embInfo = embModel != nil ? "CoreML" : "MLX"
             print("Using Sortformer backend (CoreML seg, \(embInfo) emb, window=\(String(format: "%.0f", windowDuration))s)")
             pipeline = try DiarizationPipeline(
                 sortformerModelPath: sfPath,
@@ -178,12 +176,149 @@ struct Run: ParsableCommand {
         }
         pipeline.verbose = verbose
 
-        let segments = pipeline.run(audio: audio)
-        print("\nDiarization result (\(segments.count) segments):")
-        for seg in segments {
-            print("  \(seg.speaker): \(String(format: "%.1f", seg.start))s - \(String(format: "%.1f", seg.end))s")
+        let result = pipeline.run(audio: audio)
+
+        // Save speaker embeddings for `profile set` to reference
+        let lastRun = LastRunData(speakers: result.speakers.map {
+            LastRunSpeaker(label: $0.label, embedding: $0.embedding)
+        })
+        let lastRunPath = NSTemporaryDirectory() + "diar_last_run.json"
+        let lastRunData = try JSONEncoder().encode(lastRun)
+        try lastRunData.write(to: URL(fileURLWithPath: lastRunPath))
+
+        // Profile matching
+        var matchedNames = [String: String]()  // speaker label -> profile name
+        if let profilesPath = profiles {
+            let loadedProfiles = try CLIProfile.load(from: profilesPath)
+            if !loadedProfiles.isEmpty {
+                let matches = SpeakerMatcher.match(
+                    speakers: result.speakers, against: loadedProfiles
+                )
+                let matched = matches.filter { $0.profile != nil }
+                print("\n\(result.speakers.count) speakers detected, \(matched.count) matched to profiles")
+                for match in matches where match.profile != nil {
+                    let name = match.profile!.name
+                    matchedNames[match.speaker.label] = name
+                    print("  \(match.speaker.label) → \(name) (confidence: \(String(format: "%.3f", match.confidence)))")
+                }
+            }
+        }
+
+        print("\nDiarization result (\(result.segments.count) segments, \(result.speakers.count) speakers):")
+        for seg in result.segments {
+            let displayName = matchedNames[seg.speaker.label] ?? seg.speaker.label
+            print("  \(displayName): \(String(format: "%.1f", seg.start))s - \(String(format: "%.1f", seg.end))s")
         }
     }
+}
+
+// MARK: - Profile Command Group
+
+struct Profile: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        abstract: "Manage speaker profiles",
+        subcommands: [ProfileList.self, ProfileSet.self]
+    )
+}
+
+struct ProfileList: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "list",
+        abstract: "List known speaker profiles"
+    )
+
+    @Option(name: .long, help: "Path to profiles JSON file")
+    var profiles: String = "profiles.json"
+
+    func run() throws {
+        let loaded = try CLIProfile.load(from: profiles)
+        if loaded.isEmpty {
+            print("No profiles found in \(profiles)")
+            return
+        }
+        print("\(loaded.count) profiles:")
+        for p in loaded {
+            print("  \(p.name) (\(p.embeddings.count) embeddings)")
+        }
+    }
+}
+
+struct ProfileSet: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "set",
+        abstract: "Create or update a speaker profile from last run"
+    )
+
+    @Option(name: .long, help: "Path to profiles JSON file")
+    var profiles: String = "profiles.json"
+
+    @Option(name: .long, help: "Speaker label from last run (e.g. SPEAKER_00)")
+    var speaker: String
+
+    @Option(name: .long, help: "Name to assign to this speaker")
+    var name: String
+
+    func run() throws {
+        // Load last run data
+        let lastRunPath = NSTemporaryDirectory() + "diar_last_run.json"
+        let lastRunURL = URL(fileURLWithPath: lastRunPath)
+        guard FileManager.default.fileExists(atPath: lastRunPath) else {
+            throw ValidationError("No last run data found. Run diarization first.")
+        }
+        let lastRunData = try Data(contentsOf: lastRunURL)
+        let lastRun = try JSONDecoder().decode(LastRunData.self, from: lastRunData)
+
+        guard let speakerData = lastRun.speakers.first(where: { $0.label == speaker }) else {
+            let available = lastRun.speakers.map(\.label).joined(separator: ", ")
+            throw ValidationError("Speaker '\(speaker)' not found in last run. Available: \(available)")
+        }
+
+        // Load or create profiles
+        var loaded = (try? CLIProfile.load(from: profiles)) ?? []
+
+        if let idx = loaded.firstIndex(where: { $0.name == name }) {
+            // Add embedding to existing profile
+            loaded[idx].embeddings.append(speakerData.embedding)
+            print("Updated profile '\(name)' (\(loaded[idx].embeddings.count) embeddings)")
+        } else {
+            // Create new profile
+            let profile = CLIProfile(name: name, embeddings: [speakerData.embedding])
+            loaded.append(profile)
+            print("Created profile '\(name)' with 1 embedding")
+        }
+
+        try CLIProfile.save(loaded, to: profiles)
+    }
+}
+
+// MARK: - CLI Profile Type (test-target storage, not library code)
+
+struct CLIProfile: Codable, SpeakerProfile {
+    var name: String
+    var embeddings: [[Float]]
+
+    static func load(from path: String) throws -> [CLIProfile] {
+        let url = URL(fileURLWithPath: path)
+        guard FileManager.default.fileExists(atPath: path) else { return [] }
+        let data = try Data(contentsOf: url)
+        return try JSONDecoder().decode([CLIProfile].self, from: data)
+    }
+
+    static func save(_ profiles: [CLIProfile], to path: String) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .prettyPrinted
+        let data = try encoder.encode(profiles)
+        try data.write(to: URL(fileURLWithPath: path))
+    }
+}
+
+struct LastRunSpeaker: Codable {
+    let label: String
+    let embedding: [Float]
+}
+
+struct LastRunData: Codable {
+    let speakers: [LastRunSpeaker]
 }
 
 // MARK: - Audio Loading

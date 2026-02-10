@@ -10,6 +10,7 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/ml-explore/mlx-swift.git", from: "0.21.0"),
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.2.0"),
+        .package(url: "https://github.com/FluidInference/FluidAudio", branch: "main"),
     ],
     targets: [
         .target(
@@ -27,6 +28,20 @@ let package = Package(
                 "AxiiDiarization",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
             ]
+        ),
+        .executableTarget(
+            name: "DiarUI",
+            dependencies: [
+                "AxiiDiarization",
+                .product(name: "FluidAudio", package: "FluidAudio"),
+            ],
+            linkerSettings: [
+                .linkedFramework("AVFoundation"),
+            ]
+        ),
+        .testTarget(
+            name: "AxiiDiarizationTests",
+            dependencies: ["AxiiDiarization"]
         ),
     ]
 )

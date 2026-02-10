@@ -30,15 +30,13 @@ public struct NeMoFBank {
         MLXArray((0..<winLength).map { Int32($0) })
 
     /// Mel filterbank loaded from NeMo reference (80, 257) transposed to (257, 80).
-    /// Falls back to computed Slaney-style filterbank if file not found.
+    /// Falls back to computed Slaney-normalized filterbank if file not found.
     private static let melFilterbank: MLXArray = {
         let path = "Models/nemo_mel_filterbank.npy"
         if FileManager.default.fileExists(atPath: path),
            let data = try? MLXArray.loadNpy(path: path) {
-            // data shape: (80, 257) -> transpose to (257, 80) for matmul
             return data.transposed()
         }
-        // Fallback: compute filterbank (may differ slightly from NeMo)
         return computeMelFilterbank().transposed()
     }()
 
@@ -113,8 +111,9 @@ public struct NeMoFBank {
         return centered / featureStd
     }
 
-    /// Compute mel filterbank matrix (fallback if .npy not available).
-    /// Returns: (80, 257) filterbank using Slaney mel scale.
+    /// Compute mel filterbank matrix with Slaney normalization.
+    /// Matches librosa.filters.mel(norm='slaney') / NeMo defaults.
+    /// Returns: (80, 257) filterbank.
     private static func computeMelFilterbank() -> MLXArray {
         let lowFreq: Float = 0.0
         let highFreq = Float(sampleRate) / 2.0
@@ -139,6 +138,15 @@ public struct NeMoFBank {
                     filters[m][k] = (freq - fLeft) / (fCenter - fLeft)
                 } else if freq > fCenter && freq <= fRight && fRight != fCenter {
                     filters[m][k] = (fRight - freq) / (fRight - fCenter)
+                }
+            }
+
+            // Slaney normalization: divide by bandwidth (area normalization)
+            let bandwidth = fRight - fLeft
+            if bandwidth > 0 {
+                let norm = 2.0 / bandwidth
+                for k in 0..<numFreqBins {
+                    filters[m][k] *= norm
                 }
             }
         }
