@@ -1,8 +1,8 @@
 // CoreML wrapper for Sortformer diarization model.
 // Takes mel spectrogram features and returns per-frame speaker probabilities.
 //
-// Model: nvidia/diar_sortformer_4spk-v1 converted to CoreML (FP16).
-// Input:  mel_features (1, 80, T) — NeMo-compatible mel spectrogram
+// Model: nvidia/diar_streaming_sortformer_4spk-v2.1 converted to CoreML (FP32).
+// Input:  mel_features (1, 128, T) — NeMo-compatible mel spectrogram
 // Output: speaker_probs (1, T/8, 4) — sigmoid probabilities per speaker per frame
 
 import CoreML
@@ -42,7 +42,7 @@ public class SortformerSegmentation: @unchecked Sendable {
 
     /// Run Sortformer inference on mel features.
     /// - Parameters:
-    ///   - melFeatures: flat (80 * T) mel spectrogram from NeMoFBank.compute()
+    ///   - melFeatures: flat (128 * T) mel spectrogram from NeMoFBank.compute()
     ///   - melFrameCount: T, the number of mel frames
     /// - Returns: flat (T_out * 4) speaker probabilities where T_out = paddedT / 8
     public func predict(melFeatures: [Float], melFrameCount: Int) throws -> (probs: [Float], validFrames: Int) {
@@ -50,13 +50,13 @@ public class SortformerSegmentation: @unchecked Sendable {
         let paddedT = Self.fixedMelFrames
         let totalInput = NeMoFBank.numMelBins * paddedT
 
-        // Prepare input: (1, 80, paddedT) as Float32
+        // Prepare input: (1, 128, paddedT) as Float32
         let melArray = try MLMultiArray(
             shape: [1, NSNumber(value: NeMoFBank.numMelBins), NSNumber(value: paddedT)],
             dataType: .float32
         )
         let melDst = melArray.dataPointer.assumingMemoryBound(to: Float.self)
-        // Copy row-by-row: source layout is (80, melFrameCount), dest is (80, paddedT).
+        // Copy row-by-row: source layout is (128, melFrameCount), dest is (128, paddedT).
         // Flat copy would misalign rows when melFrameCount != paddedT.
         let copyFrames = min(melFrameCount, paddedT)
         melFeatures.withUnsafeBufferPointer { src in

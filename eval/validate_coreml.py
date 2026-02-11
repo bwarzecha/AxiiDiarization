@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 
 TEST_DATA = Path(__file__).resolve().parent.parent / "TestData"
-COREML_MODEL = Path("Models") / "sortformer_4spk.mlpackage"
+COREML_MODEL = Path("Models") / "sortformer_4spk_v21.mlpackage"
 SAMPLE_RATE = 16000
 
 
@@ -28,7 +28,7 @@ def load_nemo_model():
     from nemo.collections.asr.models import SortformerEncLabelModel
 
     model = SortformerEncLabelModel.from_pretrained(
-        "nvidia/diar_sortformer_4spk-v1"
+        "nvidia/diar_streaming_sortformer_4spk-v2.1"
     )
     model.eval()
     model.cpu()

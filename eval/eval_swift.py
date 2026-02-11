@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 CLI = ".build/xcode/Build/Products/Release/DiarCLI"
 SEG_WEIGHTS = "Models/segmentation_pyannet.safetensors"
-SORTFORMER_MODEL = "Models/sortformer_4spk.mlpackage"
+SORTFORMER_MODEL = "Models/sortformer_4spk_v21.mlpackage"
 EMB_WEIGHTS = "Models/wespeaker_resnet34.safetensors"
 TEST_DATA = Path(__file__).resolve().parent.parent / "TestData"
 RESULTS_DIR = Path("eval_results")

@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 CLI = ".build/xcode/Build/Products/Release/DiarCLI"
-SORTFORMER = "Models/sortformer_4spk.mlpackage"
+SORTFORMER = "Models/sortformer_4spk_v21.mlpackage"
 EMB_MODEL = "Models/wespeaker_resnet34.mlpackage"
 WHISPER_MODEL = "mlx-community/whisper-small-mlx"
 PARAKEET_MODEL = "mlx-community/parakeet-tdt-0.6b-v3"

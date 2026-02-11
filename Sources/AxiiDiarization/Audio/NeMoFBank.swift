@@ -1,7 +1,7 @@
-// NeMo-compatible mel filterbank extraction for Sortformer.
-// Matches NeMo AudioToMelSpectrogramPreprocessor defaults:
-//   16kHz, 80 mel bins, 25ms frames, 10ms shift, Hann window,
-//   preemphasis 0.97, n_fft=512, power spectrum, per-feature normalization.
+// NeMo-compatible mel filterbank extraction for Sortformer v2.1.
+// Matches NeMo AudioToMelSpectrogramPreprocessor config:
+//   16kHz, 128 mel bins, 25ms frames, 10ms shift, Hann window,
+//   preemphasis 0.97, n_fft=512, power spectrum, normalize=NA (no normalization).
 
 @preconcurrency import MLX
 import MLXFFT
@@ -9,7 +9,7 @@ import Foundation
 
 public struct NeMoFBank {
     public static let sampleRate: Int = 16000
-    public static let numMelBins: Int = 80
+    public static let numMelBins: Int = 128
     private static let windowSizeMs: Float = 25.0
     private static let windowStrideMs: Float = 10.0
     private static let preemphasis: Float = 0.97
@@ -29,10 +29,10 @@ public struct NeMoFBank {
     private static let frameOffsets: MLXArray =
         MLXArray((0..<winLength).map { Int32($0) })
 
-    /// Mel filterbank loaded from NeMo reference (80, 257) transposed to (257, 80).
+    /// Mel filterbank loaded from NeMo reference (128, 257) transposed to (257, 128).
     /// Falls back to computed Slaney-normalized filterbank if file not found.
     private static let melFilterbank: MLXArray = {
-        let path = "Models/nemo_mel_filterbank.npy"
+        let path = "Models/nemo_mel_filterbank_128.npy"
         if FileManager.default.fileExists(atPath: path),
            let data = try? MLXArray.loadNpy(path: path) {
             return data.transposed()
@@ -42,7 +42,7 @@ public struct NeMoFBank {
 
     /// Compute NeMo-compatible mel features from audio waveform.
     /// - Parameter waveform: (samples,) float32 audio at 16kHz (unnormalized)
-    /// - Returns: (80, T) float32 normalized log-mel features (NeMo layout: features-first)
+    /// - Returns: (128, T) float32 log-mel features (NeMo layout: features-first, no normalization)
     public static func compute(_ waveform: MLXArray) -> MLXArray {
         // Center padding: reflect-pad by n_fft//2 on both sides (matching NeMo center=True STFT)
         let padAmount = nFFT / 2  // 256
@@ -76,17 +76,15 @@ public struct NeMoFBank {
         // Power spectrum (magnitude^2), NeMo: mag_power=2.0
         let powerSpec = abs(spectrum) ** 2  // (numFrames, 257)
 
-        // Apply mel filterbank: (numFrames, 257) @ (257, 80) = (numFrames, 80)
+        // Apply mel filterbank: (numFrames, 257) @ (257, 128) = (numFrames, 128)
         let melSpec = matmul(powerSpec, melFilterbank)
 
         // Log with guard: log(x + eps)
         let logMel = log(melSpec + logEps)
 
-        // Transpose to NeMo layout: (numFrames, 80) -> (80, numFrames)
-        let features = logMel.transposed()
-
-        // Per-feature normalization: (x - mean) / std per mel bin
-        return perFeatureNormalize(features)
+        // Transpose to NeMo layout: (numFrames, 128) -> (128, numFrames)
+        // v2.1 uses normalize=NA, so no per-feature normalization
+        return logMel.transposed()
     }
 
     /// Number of mel frames for a given audio sample count (with center padding).
@@ -99,7 +97,7 @@ public struct NeMoFBank {
     // MARK: - Private
 
     /// Per-feature normalization matching NeMo normalize_batch("per_feature").
-    /// Input: (80, T), Output: (80, T) normalized.
+    /// Input: (128, T), Output: (128, T) normalized.
     private static func perFeatureNormalize(_ x: MLXArray) -> MLXArray {
         // Mean per feature: (80, 1)
         let featureMean = mean(x, axis: 1, keepDims: true)
@@ -113,7 +111,7 @@ public struct NeMoFBank {
 
     /// Compute mel filterbank matrix with Slaney normalization.
     /// Matches librosa.filters.mel(norm='slaney') / NeMo defaults.
-    /// Returns: (80, 257) filterbank.
+    /// Returns: (128, 257) filterbank.
     private static func computeMelFilterbank() -> MLXArray {
         let lowFreq: Float = 0.0
         let highFreq = Float(sampleRate) / 2.0

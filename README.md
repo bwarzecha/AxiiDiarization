@@ -82,10 +82,10 @@ $CLI segment <audio.wav> --weights Models/segmentation_pyannet.safetensors
 $CLI run <audio.wav> --seg-weights Models/segmentation_pyannet.safetensors --emb-weights Models/wespeaker_resnet34.safetensors
 
 # Sortformer pipeline with CoreML embeddings (recommended)
-$CLI run <audio.wav> --sortformer-model Models/sortformer_4spk.mlpackage --emb-model Models/wespeaker_resnet34.mlpackage
+$CLI run <audio.wav> --sortformer-model Models/sortformer_4spk_v21.mlpackage --emb-model Models/wespeaker_resnet34.mlpackage
 
 # Sortformer with custom window duration (default: 30s)
-$CLI run <audio.wav> --sortformer-model Models/sortformer_4spk.mlpackage --window-duration 15
+$CLI run <audio.wav> --sortformer-model Models/sortformer_4spk_v21.mlpackage --window-duration 15
 ```
 
 Audio must be 16kHz mono 16-bit PCM WAV.
@@ -94,7 +94,7 @@ Audio must be 16kHz mono 16-bit PCM WAV.
 
 ```bash
 # Run with profile matching
-$CLI run podcast.wav --sortformer-model Models/sortformer_4spk.mlpackage \
+$CLI run podcast.wav --sortformer-model Models/sortformer_4spk_v21.mlpackage \
   --emb-model Models/wespeaker_resnet34.mlpackage --profiles profiles.json
 
 # Name a speaker from the last run
@@ -112,7 +112,7 @@ Re-run on a different recording with the same `--profiles` file to auto-match sp
 
 ```swift
 let pipeline = try DiarizationPipeline(
-    sortformerModelPath: "Models/sortformer_4spk.mlpackage",
+    sortformerModelPath: "Models/sortformer_4spk_v21.mlpackage",
     embModelPath: "Models/wespeaker_resnet34.mlpackage"
 )
 let result = pipeline.run(audio: samples)  // [Float] at 16kHz

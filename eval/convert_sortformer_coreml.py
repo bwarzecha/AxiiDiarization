@@ -17,14 +17,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-MODEL_ID = "nvidia/diar_sortformer_4spk-v1"
+MODEL_ID = "nvidia/diar_streaming_sortformer_4spk-v2.1"
 OUTPUT_DIR = Path("Models")
-OUTPUT_NAME = "sortformer_4spk.mlpackage"
+OUTPUT_NAME = "sortformer_4spk_v21.mlpackage"
 
 # Sortformer uses 8x subsampling in the Conformer encoder
 SUBSAMPLING_FACTOR = 8
 NUM_SPEAKERS = 4
-MEL_FEATURES = 80
+MEL_FEATURES = 128  # v2.1 uses 128 mel bins (v1 used 80)
 
 
 class SortformerOfflineWrapper(nn.Module):
@@ -33,7 +33,7 @@ class SortformerOfflineWrapper(nn.Module):
     Takes mel spectrogram features and returns speaker sigmoid probabilities.
     Wraps: ConformerEncoder -> encoder_proj -> TransformerEncoder -> sigmoid head.
 
-    Input:  mel_features (1, 80, T) — mel spectrogram from NeMoFBank
+    Input:  mel_features (1, 128, T) — mel spectrogram from NeMoFBank
     Output: speaker_probs (1, T_out, 4) — per-frame speaker probabilities
     """
 
@@ -49,10 +49,10 @@ class SortformerOfflineWrapper(nn.Module):
         """Forward pass from mel features to speaker probabilities.
 
         Args:
-            mel_features: (1, 80, T) mel spectrogram
+            mel_features: (1, 128, T) mel spectrogram
             mel_length: (1,) number of valid mel frames
         """
-        # Conformer encoder: (1, 80, T) -> (1, 512, T/8)
+        # ConformerEncoder: (1, 128, T) -> (1, 512, T/8)
         enc_out, enc_len = self.encoder(
             audio_signal=mel_features, length=mel_length
         )
@@ -64,11 +64,6 @@ class SortformerOfflineWrapper(nn.Module):
         max_len = enc_out.shape[1]
         arange = torch.arange(max_len, device=enc_out.device)
         mask = (arange.unsqueeze(0) < enc_len.unsqueeze(1)).float()
-
-        # Attention mask: (1, 1, T/8, T/8)
-        attn_mask = mask.unsqueeze(1)
-        attn_mask = (1.0 - attn_mask.unsqueeze(-1) * attn_mask.unsqueeze(-2))
-        attn_mask = attn_mask * (-10000.0)
 
         # Transformer encoder
         trans_out = self.transformer_encoder(
@@ -95,6 +90,15 @@ def load_nemo_model():
     model = SortformerEncLabelModel.from_pretrained(MODEL_ID)
     model.eval()
     model.cpu()
+
+    # Disable streaming mode for offline conversion
+    if hasattr(model, 'streaming_mode') and model.streaming_mode:
+        print("  Disabling streaming_mode for offline conversion")
+        model.streaming_mode = False
+
+    mel_bins = model.cfg.preprocessor.features
+    print(f"  Mel features: {mel_bins}")
+
     return model
 
 
@@ -132,12 +136,29 @@ def verify_wrapper(nemo_model, wrapper):
     return True
 
 
+def export_mel_filterbank(nemo_model, output_path: Path):
+    """Export the 128-bin mel filterbank matrix for Swift NeMoFBank."""
+    print(f"\nExporting 128-bin mel filterbank to {output_path}...")
+    import librosa
+    cfg = nemo_model.cfg.preprocessor
+    mel_fb = librosa.filters.mel(
+        sr=cfg.sample_rate,
+        n_fft=cfg.get('n_fft', 512),
+        n_mels=cfg.features,
+        fmin=cfg.get('lowfreq', 0),
+        fmax=cfg.get('highfreq', None),
+        norm='slaney',
+    ).astype(np.float32)  # (128, 257)
+    np.save(str(output_path), mel_fb)
+    print(f"  Shape: {mel_fb.shape}, saved to {output_path}")
+
+
 def trace_and_convert(wrapper, use_fp16: bool = True):
     """Trace wrapper and convert to CoreML."""
     # Disable MHA fast path (uses _native_multi_head_attention, not supported)
     torch.backends.mha.set_fastpath_enabled(False)
 
-    # Trace with 30s input (3000 mel frames -> padded to 3008 by Conformer)
+    # Trace with 30s input (3000 mel frames)
     trace_mel_len = 3000
     example_mel = torch.randn(1, MEL_FEATURES, trace_mel_len)
     example_len = torch.tensor([trace_mel_len])
@@ -182,7 +203,6 @@ def save_model(mlmodel, output_path: Path):
     output_path.parent.mkdir(parents=True, exist_ok=True)
     mlmodel.save(str(output_path))
     # Check size
-    import shutil
     size_mb = sum(
         f.stat().st_size for f in output_path.rglob("*") if f.is_file()
     ) / 1024 / 1024
@@ -201,6 +221,10 @@ def main():
 
     nemo_model = load_nemo_model()
 
+    # Export 128-bin mel filterbank for Swift
+    mel_fb_path = OUTPUT_DIR / "nemo_mel_filterbank_128.npy"
+    export_mel_filterbank(nemo_model, mel_fb_path)
+
     # Create traceable wrapper
     wrapper = SortformerOfflineWrapper(nemo_model)
     wrapper.eval()
@@ -217,7 +241,10 @@ def main():
     output_path = OUTPUT_DIR / OUTPUT_NAME
     save_model(mlmodel, output_path)
 
-    print("\nDone! Next: run eval/validate_coreml.py to verify numerically.")
+    print("\nDone! Next steps:")
+    print("  1. Update NeMoFBank.swift to use 128 mel bins")
+    print("  2. Update SortformerSegmentation.swift model path")
+    print("  3. Run eval to verify DER")
 
 
 if __name__ == "__main__":

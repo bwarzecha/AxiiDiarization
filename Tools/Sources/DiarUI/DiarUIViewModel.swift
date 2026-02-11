@@ -100,7 +100,7 @@ final class DiarUIViewModel {
         Task {
             do {
                 let p = try DiarizationPipeline(
-                    sortformerModelPath: "Models/sortformer_4spk.mlpackage",
+                    sortformerModelPath: "Models/sortformer_4spk_v21.mlpackage",
                     embModelPath: "Models/wespeaker_resnet34.mlpackage",
                     windowDuration: 15.0
                 )
