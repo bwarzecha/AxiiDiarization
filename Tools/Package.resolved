@@ -1,5 +1,5 @@
 {
-  "originHash" : "f1cbd9b920757e4d547c806c78cddfd8c1e03b952a4e83dd9edee2261fe49d56",
+  "originHash" : "76e0846725055e43ad002ecb8b0e1e7e30e814e4fa98861627c8202975a39d1b",
   "pins" : [
     {
       "identity" : "fluidaudio",
@@ -8,15 +8,6 @@
       "state" : {
         "branch" : "main",
         "revision" : "4a8fb5669ffbdf1f06ce8968d2cd58f0d790fbef"
-      }
-    },
-    {
-      "identity" : "mlx-swift",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/ml-explore/mlx-swift.git",
-      "state" : {
-        "revision" : "6ba4827fb82c97d012eec9ab4b2de21f85c3b33d",
-        "version" : "0.30.6"
       }
     },
     {
@@ -44,15 +35,6 @@
       "state" : {
         "revision" : "d81197f35f41445bc10e94600795e68c6f5e94b0",
         "version" : "2.3.1"
-      }
-    },
-    {
-      "identity" : "swift-numerics",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/swift-numerics",
-      "state" : {
-        "revision" : "0c0290ff6b24942dadb83a929ffaaa1481df04a2",
-        "version" : "1.1.1"
       }
     },
     {

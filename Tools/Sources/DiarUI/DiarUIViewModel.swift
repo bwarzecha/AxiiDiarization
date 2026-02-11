@@ -91,6 +91,27 @@ final class DiarUIViewModel {
         segments.first(where: { currentTime >= $0.start && currentTime < $0.end })?.speakerLabel
     }
 
+    /// Find Models/ directory by walking up from the executable path.
+    private static func findModelsDir() -> String? {
+        let fm = FileManager.default
+        let marker = "Models/sortformer_4spk_v21.mlpackage"
+
+        // Check current working directory first
+        if fm.fileExists(atPath: marker) { return "Models" }
+
+        // Walk up from executable location
+        var dir = URL(fileURLWithPath: CommandLine.arguments[0])
+            .deletingLastPathComponent()
+        for _ in 0..<10 {
+            let candidate = dir.appendingPathComponent(marker)
+            if fm.fileExists(atPath: candidate.path) {
+                return dir.appendingPathComponent("Models").path
+            }
+            dir = dir.deletingLastPathComponent()
+        }
+        return nil
+    }
+
     // MARK: - Model Loading
 
     func loadModels() {
@@ -99,9 +120,13 @@ final class DiarUIViewModel {
 
         Task {
             do {
+                guard let modelsDir = Self.findModelsDir() else {
+                    self.statusMessage = "Models/ directory not found. Run from project root."
+                    return
+                }
                 let p = try DiarizationPipeline(
-                    sortformerModelPath: "Models/sortformer_4spk_v21.mlpackage",
-                    embModelPath: "Models/wespeaker_resnet34.mlpackage",
+                    sortformerModelPath: "\(modelsDir)/sortformer_4spk_v21.mlpackage",
+                    embModelPath: "\(modelsDir)/wespeaker_resnet34.mlpackage",
                     windowDuration: 15.0
                 )
                 self.pipeline = p
