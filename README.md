@@ -1,6 +1,21 @@
 # AxiiDiarization
 
-Native Swift speaker diarization using CoreML and Accelerate. Runs on macOS 14+ and iOS 17+ with zero external dependencies.
+Native Swift speaker diarization using CoreML and Accelerate. Runs on-device on macOS 14+ and iOS 17+ with zero external dependencies.
+
+- **5.3% DER** on VoxConverse (10s windows)
+- **~400x real-time** on Apple Silicon
+- Batch and streaming modes
+- Speaker matching across recordings
+
+## Installation
+
+Add to your `Package.swift`:
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/AXI-Labs/AxiiDiarization.git", from: "1.0.0"),
+]
+```
 
 ## Prerequisites
 
@@ -8,12 +23,27 @@ Native Swift speaker diarization using CoreML and Accelerate. Runs on macOS 14+ 
 - Xcode (for building)
 - Python 3 (for model conversion and evaluation)
 
-## Python Setup
+## Model Conversion (one-time)
+
+Two CoreML models must be converted from their source checkpoints:
 
 ```bash
-python3 -m venv .venv
-.venv/bin/pip install -r eval/requirements.txt
+# Install NeMo environment
+python3 -m venv .venv_nemo
+.venv_nemo/bin/pip install nemo_toolkit[asr] coremltools
+
+# Sortformer v2.1 segmentation (batch=4, 10s windows)
+.venv_nemo/bin/python3 eval/convert_sortformer_coreml.py --batch-size 4 --mel-frames 1024
+
+# ResNet34 speaker embeddings
+.venv_nemo/bin/python3 eval/convert_resnet34_coreml.py
 ```
+
+This creates:
+- `Models/sortformer_4spk_v21.mlpackage` (441 MB, [NVIDIA Open Model License](https://developer.nvidia.com/open-model-license))
+- `Models/wespeaker_resnet34.mlpackage` (25 MB, [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0))
+
+Conversion options: `--batch-size` (default 4), `--mel-frames` (1024 for 10s windows, 3000 for 30s).
 
 ## Build
 
@@ -27,21 +57,12 @@ cd Tools && xcodebuild -scheme DiarCLI -derivedDataPath ../.build/xcode -destina
 
 **Use Release builds for evaluation and benchmarks.** Debug builds are 5-10x slower.
 
-## Model Conversion (one-time)
-
-### CoreML Models
+## Python Setup (for evaluation)
 
 ```bash
-# ResNet34 speaker embeddings -> CoreML (Apple Neural Engine)
-.venv/bin/python3 eval/convert_resnet34_coreml.py
-
-# Sortformer v2.1 segmentation -> CoreML
-.venv/bin/python3 eval/convert_sortformer_coreml.py
+python3 -m venv .venv
+.venv/bin/pip install -r eval/requirements.txt
 ```
-
-This creates:
-- `Models/wespeaker_resnet34.mlpackage` (ResNet34 speaker embeddings)
-- `Models/sortformer_4spk_v21.mlpackage` (Sortformer v2.1 segmentation)
 
 ## Usage
 
@@ -178,16 +199,16 @@ Place 7 VoxConverse test files (`.wav` + `.rttm`) into `TestData/{simple,medium,
 
 **Results (Sortformer v2.1, 10s window, CoreML):**
 
-| File | Category | DER | Speakers (pred/gt) |
-|------|----------|-----|-------------------|
-| akthc | simple | 3.9% | 2/2 |
-| ampme | simple | 2.6% | 3/3 |
-| afjiv | medium | 7.6% | 5/5 |
-| aisvi | medium | 3.0% | 8/8 |
-| cjfer | hard | 10.8% | 19/15 |
-| ldnro | hard | 4.0% | 17/15 |
-| wewoz | hard | 5.2% | 13/12 |
-| **Mean** | | **5.3%** | |
+| File | Category | DER | Speakers (pred/gt) | Time |
+|------|----------|-----|-------------------|------|
+| akthc (114s) | simple | 3.8% | 2/2 | 0.6s |
+| ampme (168s) | simple | 2.5% | 3/3 | 0.6s |
+| afjiv (156s) | medium | 7.7% | 5/5 | 0.6s |
+| aisvi (510s) | medium | 3.0% | 8/8 | 1.3s |
+| cjfer (600s) | hard | 11.1% | 19/15 | 1.6s |
+| ldnro (1095s) | hard | 4.0% | 17/15 | 2.5s |
+| wewoz (147s) | hard | 5.2% | 13/12 | 0.6s |
+| **Mean** | | **5.3%** | | |
 
 Window duration comparison:
 
@@ -243,3 +264,11 @@ Features:
 - Rename speakers and save profiles for cross-file matching
 
 First run downloads the Parakeet model (~600MB). Profiles are saved to `~/Library/Application Support/DiarUI/profiles.json`.
+
+## License
+
+MIT License. See [LICENSE](LICENSE) for details.
+
+Model weights have separate licenses:
+- Sortformer v2.1: [NVIDIA Open Model License](https://developer.nvidia.com/open-model-license)
+- WeSpeaker ResNet34: [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0)
