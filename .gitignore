@@ -1,5 +1,6 @@
 .build/
 .swiftpm/
+Package.resolved
 Models/*.safetensors
 Models/*.mlpackage
 Models/*.mlmodelc
