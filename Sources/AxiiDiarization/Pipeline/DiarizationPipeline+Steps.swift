@@ -1,6 +1,7 @@
 // Pipeline steps extracted for incremental (streaming) use.
 // Segmentation, speaker count, embedding extraction, and helper functions.
 
+import Dispatch
 import Foundation
 
 extension DiarizationPipeline {
@@ -18,53 +19,84 @@ extension DiarizationPipeline {
         }
         guard !offsets.isEmpty else { return [] }
 
+        @Sendable func prepareMel(at off: Int) -> (data: [Float], frameCount: Int) {
+            let end = min(off + windowSamples, audio.count)
+            let chunkAudio = Array(audio[off..<end])
+            let maxVal = chunkAudio.map { abs($0) }.max() ?? 0
+            let normalized = chunkAudio.map { $0 / (maxVal + 1e-05) }
+            let melData = NeMoFBank.compute(normalized)
+            return (melData, melData.count / NeMoFBank.numMelBins)
+        }
+
+        let modelBatch = sortformerModel.batchSize
         var chunks = [ChunkData]()
         var melTime = 0.0
         var coremlTime = 0.0
-        for off in offsets {
-            let end = min(off + windowSamples, audio.count)
-            let chunkAudio = Array(audio[off..<end])
 
-            // Sortformer process: normalize + mel + CoreML
-            let sigmoids: [[Float]]
+        // Pipeline: prepare mel for next batch while CoreML processes current batch
+        let melQueue = DispatchQueue(label: "sortformer.mel")
+        var nextBatchMel: [(data: [Float], frameCount: Int)]?
+
+        // Pre-compute mel for first batch
+        let firstEnd = min(modelBatch, offsets.count)
+        let mt0 = CFAbsoluteTimeGetCurrent()
+        var currentBatchMel = (0..<firstEnd).map { prepareMel(at: offsets[$0]) }
+        melTime += CFAbsoluteTimeGetCurrent() - mt0
+
+        for batchStart in stride(from: 0, to: offsets.count, by: modelBatch) {
+            let batchEnd = min(batchStart + modelBatch, offsets.count)
+            let batchOffsets = Array(offsets[batchStart..<batchEnd])
+
+            // Start mel for next batch in background (overlaps with CoreML)
+            let nextStart = batchStart + modelBatch
+            if nextStart < offsets.count {
+                let nextEnd = min(nextStart + modelBatch, offsets.count)
+                let nextOffsets = Array(offsets[nextStart..<nextEnd])
+                melQueue.async {
+                    let t = CFAbsoluteTimeGetCurrent()
+                    nextBatchMel = nextOffsets.map { prepareMel(at: $0) }
+                    melTime += CFAbsoluteTimeGetCurrent() - t
+                }
+            }
+
+            // Batch CoreML prediction
             do {
-                let t0 = CFAbsoluteTimeGetCurrent()
-                let maxVal = chunkAudio.map { abs($0) }.max() ?? 0
-                let normalized = chunkAudio.map { $0 / (maxVal + 1e-05) }
-                let melData = NeMoFBank.compute(normalized)
-                let melFrameCount = melData.count / NeMoFBank.numMelBins
-                let t1 = CFAbsoluteTimeGetCurrent()
-                melTime += t1 - t0
-
-                let (flatProbs, validFrames) = try sortformerModel.predict(
-                    melFeatures: melData, melFrameCount: melFrameCount
+                let ct0 = CFAbsoluteTimeGetCurrent()
+                let batchResults = try sortformerModel.predictBatch(
+                    melFeaturesBatch: currentBatchMel
                 )
-                let t2 = CFAbsoluteTimeGetCurrent()
-                coremlTime += t2 - t1
+                coremlTime += CFAbsoluteTimeGetCurrent() - ct0
 
-                let numFrames = min(validFrames, flatProbs.count / SortformerSegmentation.numSpeakers)
-                sigmoids = (0..<numFrames).map { t in
-                    let offset = t * SortformerSegmentation.numSpeakers
-                    return Array(flatProbs[offset..<(offset + SortformerSegmentation.numSpeakers)])
+                for (i, result) in batchResults.enumerated() {
+                    let numFrames = min(
+                        result.validFrames,
+                        result.probs.count / SortformerSegmentation.numSpeakers
+                    )
+                    guard numFrames > 0 else { continue }
+
+                    let sigmoids = (0..<numFrames).map { t in
+                        let off = t * SortformerSegmentation.numSpeakers
+                        return Array(result.probs[off..<(off + SortformerSegmentation.numSpeakers)])
+                    }
+                    let binarized = sigmoids.map { frame in
+                        frame.map { $0 > sigmoidThreshold ? Float(1.0) : Float(0.0) }
+                    }
+                    chunks.append(ChunkData(
+                        offsetSamples: batchOffsets[i], probs: sigmoids, binarized: binarized
+                    ))
                 }
             } catch {
-                log("  Sortformer error for chunk at \(off): \(error)")
-                continue
+                log("  Sortformer batch error: \(error)")
             }
 
-            let numFrames = sigmoids.count
-            guard numFrames > 0 else { continue }
-
-            // Binarize sigmoid output at threshold
-            let binarized = sigmoids.map { frame in
-                frame.map { $0 > sigmoidThreshold ? Float(1.0) : Float(0.0) }
+            // Wait for next batch mel
+            if nextStart < offsets.count {
+                melQueue.sync { currentBatchMel = nextBatchMel! }
             }
-
-            chunks.append(ChunkData(
-                offsetSamples: off, probs: sigmoids, binarized: binarized
-            ))
         }
-        log("Sortformer timing: mel=\(String(format: "%.2f", melTime))s coreml=\(String(format: "%.2f", coremlTime))s (\(offsets.count) chunks)")
+
+        let numBatches = (offsets.count + modelBatch - 1) / modelBatch
+        log("Sortformer timing: mel=\(String(format: "%.2f", melTime))s coreml=\(String(format: "%.2f", coremlTime))s (\(offsets.count) chunks, \(numBatches) batches)")
         return chunks
     }
 
@@ -146,18 +178,23 @@ extension DiarizationPipeline {
         let modelFrames = 300   // CoreML model's fixed input size (~3s)
         let minChunkFrames = 50 // minimum usable sub-chunk (~0.5s)
 
-        for meta in metas {
+        // Process metas concurrently — FBank runs on CPU while CoreML dispatches to ANE.
+        // Per-index storage avoids data races (each iteration writes to its own slot).
+        var results = [(embedding: [Float], chunkIdx: Int, speakerIdx: Int)?](
+            repeating: nil, count: metas.count
+        )
+
+        DispatchQueue.concurrentPerform(iterations: metas.count) { i in
+            let meta = metas[i]
             let fbankFlat = FBank.computeCentered(meta.activeAudio)
             let totalFrames = meta.numFrames
 
-            guard totalFrames >= minChunkFrames else { continue }
+            guard totalFrames >= minChunkFrames else { return }
 
-            // Split into sub-chunks, compute embedding per sub-chunk
             var subEmbeddings = [[Float]]()
             var frameOffset = 0
             while frameOffset < totalFrames {
                 let remaining = totalFrames - frameOffset
-                // If remainder < full chunk + minimum, take it all as one
                 let chunkLen = (remaining <= modelFrames + minChunkFrames) ? remaining : modelFrames
                 guard chunkLen >= minChunkFrames else { break }
 
@@ -171,26 +208,28 @@ extension DiarizationPipeline {
                     )
                     subEmbeddings.append(emb)
                 } catch {
-                    log("CoreML embedding error: \(error)")
+                    // CoreML error for this sub-chunk — skip it
                 }
 
                 frameOffset += modelFrames
             }
 
-            guard !subEmbeddings.isEmpty else { continue }
+            guard !subEmbeddings.isEmpty else { return }
 
-            // Average sub-chunk embeddings
             let dim = subEmbeddings[0].count
             var avgEmb = [Float](repeating: 0, count: dim)
             for emb in subEmbeddings {
                 for d in 0..<dim { avgEmb[d] += emb[d] }
             }
             let scale = 1.0 / Float(subEmbeddings.count)
-            embeddings[meta.chunkIdx][meta.speakerIdx] = avgEmb.map { $0 * scale }
-            valid[meta.chunkIdx][meta.speakerIdx] = true
-            if verbose && subEmbeddings.count > 1 {
-                log("  emb c[\(meta.chunkIdx)]s[\(meta.speakerIdx)]: \(totalFrames) frames -> \(subEmbeddings.count) sub-chunks")
-            }
+            results[i] = (avgEmb.map { $0 * scale }, meta.chunkIdx, meta.speakerIdx)
+        }
+
+        // Merge concurrent results
+        for result in results {
+            guard let r = result else { continue }
+            embeddings[r.chunkIdx][r.speakerIdx] = r.embedding
+            valid[r.chunkIdx][r.speakerIdx] = true
         }
 
         return (embeddings, valid)

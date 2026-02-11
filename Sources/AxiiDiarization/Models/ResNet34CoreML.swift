@@ -45,16 +45,11 @@ public class ResNet34CoreML: @unchecked Sendable {
     }
 
     /// Run embedding inference on mel features.
-    /// - Parameters:
-    ///   - melFeatures: flat (T * 80) mel features from FBank (time-major: [f0_b0..f0_b79, f1_b0..])
-    ///   - melFrameCount: T, the number of mel frames
-    /// - Returns: 256-dim speaker embedding
+    /// Thread-safe: allocates per call so concurrent callers don't share state.
     public func predict(melFeatures: [Float], melFrameCount: Int) throws -> [Float] {
         let paddedT = fixedMelFrames
         let numBins = Self.numMelBins
 
-        // Prepare input: (1, 80, paddedT) as Float32
-        // FBank output is time-major (T, 80), CoreML expects feature-major (80, T)
         let melArray = try MLMultiArray(
             shape: [1, NSNumber(value: numBins), NSNumber(value: paddedT)],
             dataType: .float32
@@ -76,7 +71,6 @@ public class ResNet34CoreML: @unchecked Sendable {
             }
         }
 
-        // Length input: actual mel frame count (clamped to padded size)
         let clampedLen = min(melFrameCount, paddedT)
         let lenArray = try MLMultiArray(shape: [1], dataType: .int32)
         lenArray[0] = NSNumber(value: Int32(clampedLen))
@@ -91,7 +85,6 @@ public class ResNet34CoreML: @unchecked Sendable {
             throw ResNet34CoreMLError.missingOutput
         }
 
-        // Extract 256-dim embedding, handling Float16 if needed
         let totalElements = embOutput.count
         if embOutput.dataType == .float16 {
             let ptr = embOutput.dataPointer.assumingMemoryBound(to: Float16.self)

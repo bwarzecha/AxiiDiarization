@@ -6,6 +6,7 @@ Mel spectrogram computation is handled in Swift (NeMoFBank.swift).
 
 Usage:
     .venv_nemo/bin/python3 eval/convert_sortformer_coreml.py
+    .venv_nemo/bin/python3 eval/convert_sortformer_coreml.py --batch-size 4 --mel-frames 1024
     .venv_nemo/bin/python3 eval/convert_sortformer_coreml.py --fp16  # Experimental
 """
 import argparse
@@ -33,8 +34,8 @@ class SortformerOfflineWrapper(nn.Module):
     Takes mel spectrogram features and returns speaker sigmoid probabilities.
     Wraps: ConformerEncoder -> encoder_proj -> TransformerEncoder -> sigmoid head.
 
-    Input:  mel_features (1, 128, T) — mel spectrogram from NeMoFBank
-    Output: speaker_probs (1, T_out, 4) — per-frame speaker probabilities
+    Input:  mel_features (B, 128, T) — mel spectrogram from NeMoFBank
+    Output: speaker_probs (B, T_out, 4) — per-frame speaker probabilities
     """
 
     def __init__(self, nemo_model):
@@ -153,17 +154,18 @@ def export_mel_filterbank(nemo_model, output_path: Path):
     print(f"  Shape: {mel_fb.shape}, saved to {output_path}")
 
 
-def trace_and_convert(wrapper, use_fp16: bool = True):
+def trace_and_convert(
+    wrapper, batch_size: int = 1, mel_frames: int = 3000,
+    use_fp16: bool = True,
+):
     """Trace wrapper and convert to CoreML."""
     # Disable MHA fast path (uses _native_multi_head_attention, not supported)
     torch.backends.mha.set_fastpath_enabled(False)
 
-    # Trace with 30s input (3000 mel frames)
-    trace_mel_len = 3000
-    example_mel = torch.randn(1, MEL_FEATURES, trace_mel_len)
-    example_len = torch.tensor([trace_mel_len])
+    example_mel = torch.randn(batch_size, MEL_FEATURES, mel_frames)
+    example_len = torch.tensor([mel_frames] * batch_size)
 
-    print(f"\nTracing with mel input shape (1, {MEL_FEATURES}, {trace_mel_len})...")
+    print(f"\nTracing with mel input shape ({batch_size}, {MEL_FEATURES}, {mel_frames})...")
     with torch.no_grad():
         traced = torch.jit.trace(wrapper, (example_mel, example_len))
 
@@ -174,10 +176,9 @@ def trace_and_convert(wrapper, use_fp16: bool = True):
         trace_diff = (traced_out - eager_out).abs().max().item()
         print(f"  Trace vs eager max diff: {trace_diff:.2e}")
 
-    # Convert to CoreML with fixed shape for GPU dispatch.
-    # Fixed shape avoids variable-shape CPU fallback.
-    print("\nConverting to CoreML (fixed shape 3000)...")
-    fixed_mel = (1, MEL_FEATURES, 3000)  # 30s chunks padded to 3000 mel frames
+    # Convert to CoreML with fixed shape for GPU/ANE dispatch.
+    print(f"\nConverting to CoreML (batch={batch_size}, mel={mel_frames})...")
+    fixed_mel = (batch_size, MEL_FEATURES, mel_frames)
 
     precision = ct.precision.FLOAT32 if not use_fp16 else ct.precision.FLOAT16
     print(f"  Compute precision: {precision}")
@@ -186,7 +187,9 @@ def trace_and_convert(wrapper, use_fp16: bool = True):
         traced,
         inputs=[
             ct.TensorType(name="mel_features", shape=fixed_mel),
-            ct.TensorType(name="mel_length", shape=(1,), dtype=np.int32),
+            ct.TensorType(
+                name="mel_length", shape=(batch_size,), dtype=np.int32,
+            ),
         ],
         outputs=[ct.TensorType(name="speaker_probs")],
         compute_precision=precision,
@@ -217,6 +220,15 @@ def main():
         "--fp16", action="store_true",
         help="Use FP16 compute precision (experimental, may produce near-zero output)",
     )
+    parser.add_argument(
+        "--batch-size", type=int, default=4,
+        help="Batch size for CoreML model (default: 4)",
+    )
+    parser.add_argument(
+        "--mel-frames", type=int, default=1024,
+        help="Fixed mel frame count — must cover window duration "
+        "(1024 ≈ 10s, 1500 ≈ 15s, 3000 ≈ 30s, default: 1024)",
+    )
     args = parser.parse_args()
 
     nemo_model = load_nemo_model()
@@ -235,15 +247,19 @@ def main():
         return
 
     # Trace and convert (FP32 default — FP16 breaks Sortformer's transformer layers)
-    mlmodel = trace_and_convert(wrapper, use_fp16=args.fp16)
+    mlmodel = trace_and_convert(
+        wrapper, batch_size=args.batch_size, mel_frames=args.mel_frames,
+        use_fp16=args.fp16,
+    )
 
     # Save
     output_path = OUTPUT_DIR / OUTPUT_NAME
     save_model(mlmodel, output_path)
 
-    print("\nDone! Next steps:")
-    print("  1. Update NeMoFBank.swift to use 128 mel bins")
-    print("  2. Update SortformerSegmentation.swift model path")
+    print(f"\nDone! Model shape: batch={args.batch_size}, mel={args.mel_frames}")
+    print("Next steps:")
+    print("  1. Delete cached model: rm -rf Models/sortformer_4spk_v21.mlmodelc")
+    print("  2. Rebuild CLI: cd Tools && xcodebuild ...")
     print("  3. Run eval to verify DER")
 
 

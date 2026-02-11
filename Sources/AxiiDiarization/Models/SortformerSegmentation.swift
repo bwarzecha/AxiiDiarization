@@ -2,8 +2,8 @@
 // Takes mel spectrogram features and returns per-frame speaker probabilities.
 //
 // Model: nvidia/diar_streaming_sortformer_4spk-v2.1 converted to CoreML (FP32).
-// Input:  mel_features (1, 128, T) — NeMo-compatible mel spectrogram
-// Output: speaker_probs (1, T/8, 4) — sigmoid probabilities per speaker per frame
+// Input:  mel_features (B, 128, T) — NeMo-compatible mel spectrogram
+// Output: speaker_probs (B, T/8, 4) — sigmoid probabilities per speaker per frame
 
 import CoreML
 import Foundation
@@ -14,11 +14,15 @@ public class SortformerSegmentation: @unchecked Sendable {
     /// Output frame duration in seconds: hop_length * subsampling / sample_rate
     public static let frameDuration: Double = 0.08  // 80ms
 
-    /// Fixed mel frame count the CoreML model was compiled with.
-    /// All inputs are zero-padded to this length; model masks via mel_length.
-    private static let fixedMelFrames = 3000
+    /// Detected from CoreML model input shape.
+    let fixedMelFrames: Int
+    let batchSize: Int
 
     private let model: MLModel
+
+    /// Pre-allocated CoreML input arrays (reused across predict calls).
+    private let melArray: MLMultiArray
+    private let lenArray: MLMultiArray
 
     public init(modelPath: String) throws {
         let modelURL = URL(fileURLWithPath: modelPath)
@@ -37,44 +41,69 @@ public class SortformerSegmentation: @unchecked Sendable {
         let config = MLModelConfiguration()
         config.computeUnits = .all
         self.model = try MLModel(contentsOf: compiledURL, configuration: config)
+
+        // Detect batch size and mel frames from model input shape
+        let desc = self.model.modelDescription
+        guard let melInput = desc.inputDescriptionsByName["mel_features"],
+              let constraint = melInput.multiArrayConstraint else {
+            throw SortformerError.invalidModel
+        }
+        let shape = constraint.shape
+        self.batchSize = shape[0].intValue
+        self.fixedMelFrames = shape[2].intValue
+
+        // Pre-allocate input arrays (reused across all predict calls)
+        self.melArray = try MLMultiArray(shape: shape, dataType: .float32)
+        self.lenArray = try MLMultiArray(
+            shape: [NSNumber(value: batchSize)], dataType: .int32
+        )
     }
 
-    /// Run Sortformer inference on mel features.
-    /// - Parameters:
-    ///   - melFeatures: flat (128 * T) mel spectrogram from NeMoFBank.compute()
-    ///   - melFrameCount: T, the number of mel frames
-    /// - Returns: flat (T_out * 4) speaker probabilities where T_out = paddedT / 8
-    public func predict(melFeatures: [Float], melFrameCount: Int) throws -> (probs: [Float], validFrames: Int) {
-        // Pad to fixed shape for GPU/ANE dispatch
-        let paddedT = Self.fixedMelFrames
-        let totalInput = NeMoFBank.numMelBins * paddedT
-
-        // Prepare input: (1, 128, paddedT) as Float32
-        let melArray = try MLMultiArray(
-            shape: [1, NSNumber(value: NeMoFBank.numMelBins), NSNumber(value: paddedT)],
-            dataType: .float32
+    /// Single-chunk prediction (pads unused batch slots with zeros).
+    public func predict(
+        melFeatures: [Float], melFrameCount: Int
+    ) throws -> (probs: [Float], validFrames: Int) {
+        let results = try predictBatch(
+            melFeaturesBatch: [(melFeatures, melFrameCount)]
         )
+        return results[0]
+    }
+
+    /// Batch prediction — up to batchSize chunks in one CoreML call.
+    func predictBatch(
+        melFeaturesBatch: [(data: [Float], frameCount: Int)]
+    ) throws -> [(probs: [Float], validFrames: Int)] {
+        let count = melFeaturesBatch.count
+        let paddedT = fixedMelFrames
+        let numBins = NeMoFBank.numMelBins
         let melDst = melArray.dataPointer.assumingMemoryBound(to: Float.self)
-        // Copy row-by-row: source layout is (128, melFrameCount), dest is (128, paddedT).
-        // Flat copy would misalign rows when melFrameCount != paddedT.
-        let copyFrames = min(melFrameCount, paddedT)
-        melFeatures.withUnsafeBufferPointer { src in
-            for bin in 0..<NeMoFBank.numMelBins {
-                let srcOff = bin * melFrameCount
-                let dstOff = bin * paddedT
-                melDst.advanced(by: dstOff)
-                    .update(from: src.baseAddress!.advanced(by: srcOff), count: copyFrames)
-                if copyFrames < paddedT {
-                    melDst.advanced(by: dstOff + copyFrames)
-                        .update(repeating: 0, count: paddedT - copyFrames)
+        let sliceSize = numBins * paddedT
+
+        // Fill batch slots
+        for b in 0..<batchSize {
+            let batchOffset = b * sliceSize
+            if b < count {
+                let (data, frameCount) = melFeaturesBatch[b]
+                let copyFrames = min(frameCount, paddedT)
+                data.withUnsafeBufferPointer { src in
+                    for bin in 0..<numBins {
+                        let srcOff = bin * frameCount
+                        let dstOff = batchOffset + bin * paddedT
+                        melDst.advanced(by: dstOff)
+                            .update(from: src.baseAddress!.advanced(by: srcOff), count: copyFrames)
+                        if copyFrames < paddedT {
+                            melDst.advanced(by: dstOff + copyFrames)
+                                .update(repeating: 0, count: paddedT - copyFrames)
+                        }
+                    }
                 }
+                lenArray[b] = NSNumber(value: Int32(min(frameCount, paddedT)))
+            } else {
+                // Zero unused batch slots
+                memset(melDst.advanced(by: batchOffset), 0, sliceSize * MemoryLayout<Float>.size)
+                lenArray[b] = NSNumber(value: Int32(0))
             }
         }
-
-        // Length input: actual mel frame count (clamped to padded size for masking)
-        let clampedLen = min(melFrameCount, paddedT)
-        let lenArray = try MLMultiArray(shape: [1], dataType: .int32)
-        lenArray[0] = NSNumber(value: Int32(clampedLen))
 
         let input = try MLDictionaryFeatureProvider(dictionary: [
             "mel_features": MLFeatureValue(multiArray: melArray),
@@ -86,39 +115,48 @@ public class SortformerSegmentation: @unchecked Sendable {
             throw SortformerError.missingOutput
         }
 
-        // Extract output — model outputs Float16, convert to Float32
-        let totalElements = probs.count
-        let result: [Float]
+        // Extract per-batch results: output shape is (B, T_out, numSpeakers)
+        let tOut = paddedT / Self.subsamplingFactor
+        let elementsPerBatch = tOut * Self.numSpeakers
+
+        var results = [(probs: [Float], validFrames: Int)]()
         if probs.dataType == .float16 {
             let ptr = probs.dataPointer.assumingMemoryBound(to: Float16.self)
-            result = (0..<totalElements).map { Float(ptr[$0]) }
+            for b in 0..<count {
+                let start = b * elementsPerBatch
+                let batchProbs = (start..<(start + elementsPerBatch)).map { Float(ptr[$0]) }
+                let validFrames = (min(melFeaturesBatch[b].frameCount, paddedT)
+                    + Self.subsamplingFactor - 1) / Self.subsamplingFactor
+                results.append((batchProbs, validFrames))
+            }
         } else {
             let ptr = probs.dataPointer.assumingMemoryBound(to: Float.self)
-            result = Array(UnsafeBufferPointer(start: ptr, count: totalElements))
+            for b in 0..<count {
+                let start = b * elementsPerBatch
+                let batchProbs = Array(UnsafeBufferPointer(
+                    start: ptr.advanced(by: start), count: elementsPerBatch
+                ))
+                let validFrames = (min(melFeaturesBatch[b].frameCount, paddedT)
+                    + Self.subsamplingFactor - 1) / Self.subsamplingFactor
+                results.append((batchProbs, validFrames))
+            }
         }
 
-        // Valid output frames = ceil(melFrameCount / subsamplingFactor)
-        // The model masks padded frames to zero via mel_length
-        let validFrames = (melFrameCount + Self.subsamplingFactor - 1) / Self.subsamplingFactor
-        return (result, validFrames)
+        return results
     }
 
     /// Convenience: run on raw audio, handling mel extraction.
-    /// - Parameter audio: raw float32 audio at 16kHz
-    /// - Returns: (T_out, numSpeakers) speaker probabilities
     public func process(audio: [Float]) throws -> [[Float]] {
-        // NeMo normalization: (1 / (max + eps)) * signal
         let maxVal = audio.map { abs($0) }.max() ?? 0
         let normalized = audio.map { $0 / (maxVal + 1e-05) }
 
-        // Compute mel features: returns flat (128 * T) features-first
         let melData = NeMoFBank.compute(normalized)
         let melFrameCount = melData.count / NeMoFBank.numMelBins
 
-        // Run CoreML prediction
-        let (flatProbs, validFrames) = try predict(melFeatures: melData, melFrameCount: melFrameCount)
+        let (flatProbs, validFrames) = try predict(
+            melFeatures: melData, melFrameCount: melFrameCount
+        )
 
-        // Reshape to (validFrames, numSpeakers), trimming padded output
         let numFrames = min(validFrames, flatProbs.count / Self.numSpeakers)
         var result = [[Float]]()
         result.reserveCapacity(numFrames)
@@ -132,11 +170,14 @@ public class SortformerSegmentation: @unchecked Sendable {
 
 enum SortformerError: Error, LocalizedError {
     case missingOutput
+    case invalidModel
 
     var errorDescription: String? {
         switch self {
         case .missingOutput:
             return "CoreML model did not return 'speaker_probs' output"
+        case .invalidModel:
+            return "CoreML model missing expected 'mel_features' input"
         }
     }
 }
