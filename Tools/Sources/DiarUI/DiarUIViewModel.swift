@@ -9,15 +9,33 @@ import Foundation
 private typealias DiarResult = AxiiDiarization.DiarizationResult
 private typealias DiarSegment = AxiiDiarization.DiarizationSegment
 
+extension SpeakerIdentification {
+    var speakerID: String? {
+        switch self {
+        case .unknown: nil
+        case .autoMatched(let id, _): id
+        case .pinned(let id): id
+        }
+    }
+}
+
 // MARK: - Display Types
+
+enum IdentificationKind: Equatable {
+    case unknown, autoMatched, pinned
+}
 
 struct DisplaySegment: Identifiable {
     let id = UUID()
     let start: Double
     let end: Double
     let speakerLabel: String
+    let speakerID: String?
     var displayName: String
     let colorIndex: Int
+    let identificationKind: IdentificationKind
+    let confidence: Float?
+    var effectiveSpeaker: String { speakerID ?? speakerLabel }
 }
 
 struct TranscriptLine: Identifiable {
@@ -25,12 +43,17 @@ struct TranscriptLine: Identifiable {
     let start: Double
     let end: Double
     let speakerLabel: String
+    let speakerID: String?
     var displayName: String
     let text: String
     let colorIndex: Int
+    let identificationKind: IdentificationKind
+    let confidence: Float?
+    var effectiveSpeaker: String { speakerID ?? speakerLabel }
 }
 
 struct UIProfile: SpeakerProfile, Codable, Sendable {
+    var id: String
     var name: String
     var embeddings: [[Float]]
 }
@@ -50,7 +73,6 @@ final class DiarUIViewModel {
     var isModelLoaded = false
     var isTranscribing = false
     var audioLoaded = false
-    var speakerNames = [String: String]()
 
     // Sync: single source of truth for playhead position
     var currentTime: Double {
@@ -70,8 +92,12 @@ final class DiarUIViewModel {
     private var profiles = [UIProfile]()
     private var lastResult: DiarResult?
     private var asrManager: AsrManager?
+    private var transcribedRanges = Set<String>()
+    private var pendingTranscriptions = [(start: Double, end: Double, speakerLabel: String, identification: SpeakerIdentification, colorIndex: Int)]()
+    private var transcriptionTask: Task<Void, Never>?
 
     private let chunkDuration = 15.0
+    private var reprocessVersion = 0
 
     private let profilesPath: String = {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -88,7 +114,7 @@ final class DiarUIViewModel {
     }
 
     var activeSpeaker: String? {
-        segments.first(where: { currentTime >= $0.start && currentTime < $0.end })?.speakerLabel
+        segments.first(where: { currentTime >= $0.start && currentTime < $0.end })?.effectiveSpeaker
     }
 
     /// Find Models/ directory by walking up from the executable path.
@@ -159,6 +185,10 @@ final class DiarUIViewModel {
                 self.feedOffset = 0
                 self.segments = []
                 self.transcriptLines = []
+                self.transcribedRanges = []
+                self.pendingTranscriptions = []
+                self.transcriptionTask?.cancel()
+                self.transcriptionTask = nil
                 self.speakerCount = 0
                 self.matchedCount = 0
                 self.lastResult = nil
@@ -173,10 +203,16 @@ final class DiarUIViewModel {
 
     func startStreaming() {
         guard let pipeline, audioLoaded, !isProcessing else { return }
-        session = pipeline.createSession()
+        session = profiles.isEmpty
+            ? pipeline.createSession()
+            : pipeline.createSession(knownSpeakers: profiles)
         feedOffset = 0
         segments = []
         transcriptLines = []
+        transcribedRanges = []
+        pendingTranscriptions = []
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
         isProcessing = true
         statusMessage = "Streaming..."
         feedNextChunk()
@@ -205,19 +241,25 @@ final class DiarUIViewModel {
 
         // Run heavy processing off main thread to keep UI responsive
         Task.detached {
-            let result = session.process()
+            let result = isDone ? session.finalize() : session.process()
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.lastResult = result
                 self.updateDisplaySegments()
+                self.transcribeNewSegments(from: result)
 
                 if isDone {
                     self.isProcessing = false
-                    self.statusMessage = String(
-                        format: "Diarization done. %d segments, %d speakers. Transcribing...",
+                    self.exportEnrichedEmbeddings(from: result)
+                    let diarStatus = String(
+                        format: "Diarization done. %d segments, %d speakers.",
                         result.segments.count, result.speakers.count
                     )
-                    self.runTranscription()
+                    if self.isTranscribing {
+                        self.statusMessage = diarStatus + " Transcribing..."
+                    } else {
+                        self.statusMessage = diarStatus
+                    }
                 } else {
                     self.streamTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: false) { [weak self] _ in
                         Task { @MainActor in
@@ -229,71 +271,91 @@ final class DiarUIViewModel {
         }
     }
 
-    // MARK: - Transcription
+    // MARK: - Transcription (runs in parallel with diarization)
 
-    private func runTranscription() {
-        guard let result = lastResult, let asrManager else {
-            statusMessage = "Transcription model not available"
-            return
+    /// Enqueue new segments for transcription.
+    /// Called after each process()/finalize() — segments are queued and
+    /// processed serially by a single task to avoid concurrent ASR calls.
+    private func transcribeNewSegments(from result: DiarResult) {
+        guard asrManager != nil else { return }
+
+        let grouped = groupConsecutiveSegments(result.segments)
+        let speakerLabels = result.speakers.map { $0.label }.sorted()
+        let labelToIndex = Dictionary(uniqueKeysWithValues: speakerLabels.enumerated().map { ($1, $0) })
+
+        // Find groups whose time ranges haven't been transcribed yet
+        for group in grouped {
+            let start = group.first!.start
+            let end = group.last!.end
+            let key = String(format: "%.3f-%.3f", start, end)
+            if !transcribedRanges.contains(key) {
+                transcribedRanges.insert(key)
+                let seg = group.first!
+                let colorIndex = labelToIndex[seg.speaker.label] ?? 0
+                pendingTranscriptions.append((start, end, seg.speaker.label, seg.identification, colorIndex))
+            }
         }
 
+        // Start the serial drain loop if not already running
+        guard !pendingTranscriptions.isEmpty, transcriptionTask == nil else { return }
         isTranscribing = true
+        drainTranscriptionQueue()
+    }
 
-        Task {
-            var lines = [TranscriptLine]()
-            let speakerLabels = result.speakers.map { $0.label }.sorted()
-            let labelToIndex = Dictionary(uniqueKeysWithValues: speakerLabels.enumerated().map { ($1, $0) })
+    /// Serial transcription loop — processes one segment at a time.
+    /// New items can be appended to `pendingTranscriptions` while this runs;
+    /// the loop picks them up because await points yield the main actor.
+    /// Actual ASR inference runs in a detached task to avoid blocking the UI.
+    private func drainTranscriptionQueue() {
+        guard let asrManager else { return }
+        let samples = audioSamples
+        transcriptionTask = Task {
+            while !pendingTranscriptions.isEmpty {
+                let group = pendingTranscriptions.removeFirst()
+                let duration = group.end - group.start
+                guard duration >= 0.5 else { continue }
 
-            // Group consecutive same-speaker segments for natural transcript lines
-            let grouped = groupConsecutiveSegments(result.segments)
-
-            for (idx, group) in grouped.enumerated() {
-                let start = group.first!.start
-                let end = group.last!.end
-                let speaker = group.first!.speaker
-                let durationSec = end - start
-
-                statusMessage = String(
-                    format: "Transcribing %d/%d (%.1fs - %.1fs)...",
-                    idx + 1, grouped.count, start, end
-                )
-
-                // Skip very short segments (FluidAudio needs >0.5s)
-                guard durationSec >= 0.5 else { continue }
-
-                // Extract audio slice
-                let startSample = Int(start * 16000.0)
-                let endSample = min(Int(end * 16000.0), audioSamples.count)
+                let startSample = Int(group.start * 16000.0)
+                let endSample = min(Int(group.end * 16000.0), samples.count)
                 guard startSample < endSample else { continue }
-                let slice = Array(audioSamples[startSample..<endSample])
+                let slice = Array(samples[startSample..<endSample])
 
-                do {
-                    let asrResult = try await asrManager.transcribe(slice, source: .microphone)
-                    let text = asrResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !text.isEmpty else { continue }
+                // Run ASR off the main actor so CoreML doesn't block the UI
+                // Safe: only one transcription runs at a time (serial drain loop)
+                nonisolated(unsafe) let asr = asrManager
+                nonisolated(unsafe) let audioSlice = slice
+                let text: String? = await Task.detached(priority: .userInitiated) { @Sendable in
+                    guard let result = try? await asr.transcribe(audioSlice, source: .microphone) else { return nil }
+                    let t = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return t.isEmpty ? nil : t
+                }.value
 
-                    let nameMap = buildNameMap(result: result)
-                    let displayName = nameMap[speaker.label] ?? speaker.label
-                    let colorIndex = labelToIndex[speaker.label] ?? 0
+                guard let text else { continue }
 
-                    lines.append(TranscriptLine(
-                        start: start, end: end,
-                        speakerLabel: speaker.label,
-                        displayName: displayName,
-                        text: text,
-                        colorIndex: colorIndex
-                    ))
-                } catch {
-                    // Skip segments that fail to transcribe
-                }
+                let name = self.displayName(for: group.identification, fallback: group.speakerLabel)
+                let (kind, conf) = self.identificationFields(group.identification)
+
+                self.transcriptLines.append(TranscriptLine(
+                    start: group.start, end: group.end,
+                    speakerLabel: group.speakerLabel,
+                    speakerID: group.identification.speakerID,
+                    displayName: name,
+                    text: text,
+                    colorIndex: group.colorIndex,
+                    identificationKind: kind,
+                    confidence: conf
+                ))
+                self.transcriptLines.sort { $0.start < $1.start }
             }
 
-            self.transcriptLines = lines
+            self.transcriptionTask = nil
             self.isTranscribing = false
-            self.statusMessage = String(
-                format: "Done. %d segments, %d speakers, %d transcript lines.",
-                result.segments.count, result.speakers.count, lines.count
-            )
+            if !self.isProcessing {
+                self.statusMessage = String(
+                    format: "Done. %d segments, %d speakers, %d transcript lines.",
+                    self.segments.count, self.speakerCount, self.transcriptLines.count
+                )
+            }
         }
     }
 
@@ -326,67 +388,295 @@ final class DiarUIViewModel {
 
     // MARK: - Speaker Assignment
 
-    func assignName(speakerLabel: String, name: String) {
-        speakerNames[speakerLabel] = name
+    func assignName(speakerKey: String, name: String) {
+        guard let result = lastResult, let session else { return }
 
-        if let result = lastResult,
-           let speaker = result.speakers.first(where: { $0.label == speakerLabel }) {
-            if let idx = profiles.firstIndex(where: { $0.name == name }) {
-                profiles[idx].embeddings.append(speaker.embedding)
-            } else {
-                profiles.append(UIProfile(name: name, embeddings: [speaker.embedding]))
-            }
+        // If key is an existing profile ID, just rename it
+        if let idx = profiles.firstIndex(where: { $0.id == speakerKey }) {
+            profiles[idx].name = name
             saveProfiles()
             updateDisplaySegments()
             updateTranscriptNames()
+            return
         }
+
+        // Key is a raw cluster label — find segments to pin
+        let snapshot = result.segments
+            .filter { $0.speaker.label == speakerKey }
+            .map { ($0.start, $0.end) }
+        guard !snapshot.isEmpty else { return }
+
+        let profile = findOrCreateProfile(name: name)
+        session.pinSegments(snapshot, toSpeaker: profile)
+        saveProfiles()
+
+        // Optimistic: mark all segments for this label as pinned
+        optimisticUpdate(speakerID: profile.id, displayName: profile.name, ranges: snapshot)
+        // During streaming, next process() picks up the pin; otherwise reprocess now
+        if !isProcessing { backgroundReprocess(session: session) }
+    }
+
+    func unpinSpeaker(key: String) {
+        guard let result = lastResult, let session else { return }
+        let timeRanges = result.segments
+            .filter {
+                if case .pinned(let id) = $0.identification { return id == key }
+                return false
+            }
+            .map { ($0.start, $0.end) }
+        guard !timeRanges.isEmpty else { return }
+        session.unpinSegments(timeRanges)
+
+        // Optimistic: mark unpinned segments as unknown
+        optimisticUnpin(ranges: timeRanges)
+        if !isProcessing { backgroundReprocess(session: session) }
+    }
+
+    func mergeSpeaker(sourceKey: String, intoKey targetKey: String) {
+        guard let session, let result = lastResult else { return }
+
+        let snapshot = result.segments
+            .filter { ($0.identification.speakerID ?? $0.speaker.label) == sourceKey }
+            .map { ($0.start, $0.end) }
+        guard !snapshot.isEmpty else { return }
+
+        let profile = findOrCreateProfileByKey(targetKey)
+        session.pinSegments(snapshot, toSpeaker: profile)
+        saveProfiles()
+
+        optimisticUpdate(speakerID: profile.id, displayName: profile.name, ranges: snapshot)
+        if !isProcessing { backgroundReprocess(session: session) }
+    }
+
+    func reassignSegment(start: Double, end: Double, toKey: String) {
+        guard let session else { return }
+
+        let profile = findOrCreateProfileByKey(toKey)
+        session.pinSegments([(start, end)], toSpeaker: profile)
+        saveProfiles()
+
+        optimisticUpdate(speakerID: profile.id, displayName: profile.name, ranges: [(start, end)])
+        if !isProcessing { backgroundReprocess(session: session) }
+    }
+
+    // MARK: - Optimistic UI
+
+    /// Immediately update display for pinned segments before background reprocess.
+    private func optimisticUpdate(speakerID: String, displayName: String, ranges: [(Double, Double)]) {
+        for i in segments.indices {
+            for range in ranges {
+                if segments[i].start < range.1 && segments[i].end > range.0 {
+                    segments[i] = DisplaySegment(
+                        start: segments[i].start, end: segments[i].end,
+                        speakerLabel: segments[i].speakerLabel,
+                        speakerID: speakerID,
+                        displayName: displayName,
+                        colorIndex: segments[i].colorIndex,
+                        identificationKind: .pinned,
+                        confidence: nil
+                    )
+                }
+            }
+        }
+        transcriptLines = transcriptLines.map { line in
+            for range in ranges {
+                if line.start < range.1 && line.end > range.0 {
+                    return TranscriptLine(
+                        start: line.start, end: line.end,
+                        speakerLabel: line.speakerLabel,
+                        speakerID: speakerID,
+                        displayName: displayName,
+                        text: line.text,
+                        colorIndex: line.colorIndex,
+                        identificationKind: .pinned,
+                        confidence: nil
+                    )
+                }
+            }
+            return line
+        }
+    }
+
+    /// Immediately mark unpinned segments as unknown.
+    private func optimisticUnpin(ranges: [(Double, Double)]) {
+        for i in segments.indices {
+            for range in ranges {
+                if segments[i].start < range.1 && segments[i].end > range.0 {
+                    segments[i] = DisplaySegment(
+                        start: segments[i].start, end: segments[i].end,
+                        speakerLabel: segments[i].speakerLabel,
+                        speakerID: nil,
+                        displayName: segments[i].speakerLabel,
+                        colorIndex: segments[i].colorIndex,
+                        identificationKind: .unknown,
+                        confidence: nil
+                    )
+                }
+            }
+        }
+    }
+
+    /// Background reprocess: re-cluster + apply identification, then update UI.
+    /// Coalesced via version counter — rapid pin/unpin/merge actions only apply
+    /// the latest result, discarding stale ones.
+    private func backgroundReprocess(session: DiarizationSession) {
+        reprocessVersion += 1
+        let version = reprocessVersion
+        Task.detached {
+            let result = session.reprocess()
+            await MainActor.run { [weak self] in
+                guard let self, self.reprocessVersion == version else { return }
+                self.lastResult = result
+                self.updateDisplaySegments()
+                self.updateTranscriptNames()
+                if !self.isProcessing {
+                    self.statusMessage = String(
+                        format: "Done. %d segments, %d speakers.",
+                        result.segments.count, result.speakers.count
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - Profile Helpers
+
+    private func findOrCreateProfile(name: String) -> UIProfile {
+        if let existing = profiles.first(where: { $0.name == name }) {
+            return existing
+        }
+        let profile = UIProfile(id: UUID().uuidString, name: name, embeddings: [])
+        profiles.append(profile)
+        return profile
+    }
+
+    private func findOrCreateProfileByKey(_ key: String) -> UIProfile {
+        if let existing = profiles.first(where: { $0.id == key }) {
+            return existing
+        }
+        let name = displayNameForKey(key)
+        return findOrCreateProfile(name: name)
+    }
+
+    func profileEmbeddingCount(for name: String) -> Int {
+        profiles.first(where: { $0.name == name })?.embeddings.count ?? 0
     }
 
     // MARK: - Private Helpers
 
-    private func buildNameMap(result: DiarResult) -> [String: String] {
-        let matches = SpeakerMatcher.match(speakers: result.speakers, against: profiles)
-        var nameMap = [String: String]()
-        for match in matches {
-            if let profile = match.profile {
-                nameMap[match.speaker.label] = profile.name
-            }
+    private func displayNameForKey(_ key: String) -> String {
+        if let profile = profiles.first(where: { $0.id == key }) {
+            return profile.name
         }
-        for (label, name) in speakerNames {
-            nameMap[label] = name
+        guard let result = lastResult else { return key }
+        if let seg = result.segments.first(where: { $0.speaker.label == key }) {
+            return displayName(for: seg.identification, fallback: key)
         }
-        return nameMap
+        return key
+    }
+
+    private func identificationFields(
+        _ identification: SpeakerIdentification
+    ) -> (IdentificationKind, Float?) {
+        switch identification {
+        case .unknown: (.unknown, nil)
+        case .autoMatched(_, let confidence): (.autoMatched, confidence)
+        case .pinned: (.pinned, nil)
+        }
+    }
+
+    private func displayName(for identification: SpeakerIdentification, fallback: String) -> String {
+        switch identification {
+        case .unknown:
+            return fallback
+        case .autoMatched(let speakerID, _):
+            return profiles.first(where: { $0.id == speakerID })?.name ?? fallback
+        case .pinned(let speakerID):
+            return profiles.first(where: { $0.id == speakerID })?.name ?? fallback
+        }
     }
 
     private func updateDisplaySegments() {
         guard let result = lastResult else { return }
 
-        let nameMap = buildNameMap(result: result)
-        let speakerLabels = result.speakers.map { $0.label }.sorted()
-        let labelToIndex = Dictionary(uniqueKeysWithValues: speakerLabels.enumerated().map { ($1, $0) })
+        // Group by effective identity (profile ID or raw label for unknowns)
+        var seenKeys = Set<String>()
+        var effectiveKeys = [String]()
+        for seg in result.segments {
+            let key = seg.identification.speakerID ?? seg.speaker.label
+            if seenKeys.insert(key).inserted {
+                effectiveKeys.append(key)
+            }
+        }
+        let keyToIndex = Dictionary(uniqueKeysWithValues: effectiveKeys.enumerated().map { ($1, $0) })
 
         segments = result.segments.map { seg in
-            let idx = labelToIndex[seg.speaker.label] ?? 0
-            let displayName = nameMap[seg.speaker.label] ?? seg.speaker.label
+            let key = seg.identification.speakerID ?? seg.speaker.label
+            let idx = keyToIndex[key] ?? 0
+            let name = displayName(for: seg.identification, fallback: seg.speaker.label)
+            let (kind, conf) = identificationFields(seg.identification)
             return DisplaySegment(
                 start: seg.start, end: seg.end,
                 speakerLabel: seg.speaker.label,
-                displayName: displayName,
-                colorIndex: idx
+                speakerID: seg.identification.speakerID,
+                displayName: name,
+                colorIndex: idx,
+                identificationKind: kind,
+                confidence: conf
             )
         }
-        speakerCount = result.speakers.count
-        matchedCount = SpeakerMatcher.match(speakers: result.speakers, against: profiles)
-            .filter { $0.profile != nil }.count
+        speakerCount = effectiveKeys.count
+        matchedCount = effectiveKeys.filter { key in
+            profiles.contains { $0.id == key }
+        }.count
     }
 
     private func updateTranscriptNames() {
         guard let result = lastResult else { return }
-        let nameMap = buildNameMap(result: result)
+
+        // Build effective speaker keys for consistent color assignment
+        var seenKeys = Set<String>()
+        var effectiveKeys = [String]()
+        for seg in result.segments {
+            let key = seg.identification.speakerID ?? seg.speaker.label
+            if seenKeys.insert(key).inserted {
+                effectiveKeys.append(key)
+            }
+        }
+        let keyToIndex = Dictionary(uniqueKeysWithValues: effectiveKeys.enumerated().map { ($1, $0) })
+
+        struct LabelInfo {
+            let name: String
+            let speakerID: String?
+            let kind: IdentificationKind
+            let confidence: Float?
+            let colorIndex: Int
+        }
+        var labelInfo = [String: LabelInfo]()
+        for seg in result.segments {
+            if labelInfo[seg.speaker.label] == nil {
+                let key = seg.identification.speakerID ?? seg.speaker.label
+                let name = displayName(for: seg.identification, fallback: seg.speaker.label)
+                let (kind, conf) = identificationFields(seg.identification)
+                labelInfo[seg.speaker.label] = LabelInfo(
+                    name: name, speakerID: seg.identification.speakerID,
+                    kind: kind, confidence: conf,
+                    colorIndex: keyToIndex[key] ?? 0
+                )
+            }
+        }
         transcriptLines = transcriptLines.map { line in
-            var updated = line
-            updated.displayName = nameMap[line.speakerLabel] ?? line.speakerLabel
-            return updated
+            guard let info = labelInfo[line.speakerLabel] else { return line }
+            return TranscriptLine(
+                start: line.start, end: line.end,
+                speakerLabel: line.speakerLabel,
+                speakerID: info.speakerID,
+                displayName: info.name,
+                text: line.text,
+                colorIndex: info.colorIndex,
+                identificationKind: info.kind,
+                confidence: info.confidence
+            )
         }
     }
 
@@ -404,5 +694,16 @@ final class DiarUIViewModel {
         encoder.outputFormatting = .prettyPrinted
         guard let data = try? encoder.encode(profiles) else { return }
         try? data.write(to: URL(fileURLWithPath: profilesPath))
+    }
+
+    private func exportEnrichedEmbeddings(from result: DiarResult) {
+        var changed = false
+        for i in 0..<profiles.count {
+            if let embs = result.enrichedEmbeddings(for: profiles[i]) {
+                profiles[i].embeddings = embs
+                changed = true
+            }
+        }
+        if changed { saveProfiles() }
     }
 }

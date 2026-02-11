@@ -18,13 +18,20 @@ struct TimelineView: View {
         .blue, .green, .orange, .purple, .red, .cyan, .pink, .yellow, .mint, .indigo,
     ]
 
-    private var speakerLabels: [String] {
-        let labels = Set(segments.map { $0.speakerLabel })
-        return labels.sorted()
+    private var speakerKeys: [String] {
+        var seen = Set<String>()
+        var keys = [String]()
+        for seg in segments {
+            let key = seg.effectiveSpeaker
+            if seen.insert(key).inserted {
+                keys.append(key)
+            }
+        }
+        return keys
     }
 
     private var contentHeight: CGFloat {
-        max(CGFloat(speakerLabels.count) * (rowHeight + rowPadding) + 20, 60)
+        max(CGFloat(speakerKeys.count) * (rowHeight + rowPadding) + 20, 60)
     }
 
     var body: some View {
@@ -51,25 +58,39 @@ struct TimelineView: View {
             Canvas { context, size in
                 guard duration > 0, timelineWidth > 0 else { return }
 
-                let labelToRow = Dictionary(
-                    uniqueKeysWithValues: speakerLabels.enumerated().map { ($1, $0) }
+                let keyToRow = Dictionary(
+                    uniqueKeysWithValues: speakerKeys.enumerated().map { ($1, $0) }
                 )
 
-                // Draw segment rectangles
+                // Draw segment rectangles — opacity varies by identification
                 for seg in segments {
-                    guard let row = labelToRow[seg.speakerLabel] else { continue }
+                    guard let row = keyToRow[seg.effectiveSpeaker] else { continue }
                     let x = labelWidth + CGFloat(seg.start / duration) * timelineWidth
                     let w = CGFloat((seg.end - seg.start) / duration) * timelineWidth
                     let y = CGFloat(row) * (rowHeight + rowPadding)
                     let rect = CGRect(x: x, y: y, width: max(w, 1), height: rowHeight)
                     let color = speakerColors[seg.colorIndex % speakerColors.count]
-                    context.fill(Path(roundedRect: rect, cornerRadius: 3), with: .color(color.opacity(0.7)))
+
+                    let opacity: Double = switch seg.identificationKind {
+                    case .unknown: 0.4
+                    case .autoMatched: 0.7
+                    case .pinned: 0.85
+                    }
+                    context.fill(
+                        Path(roundedRect: rect, cornerRadius: 3),
+                        with: .color(color.opacity(opacity))
+                    )
+                    // White top-edge accent for pinned segments
+                    if seg.identificationKind == .pinned {
+                        let accent = CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: 2)
+                        context.fill(Path(accent), with: .color(.white.opacity(0.8)))
+                    }
                 }
 
                 // Draw speaker labels
-                for (idx, label) in speakerLabels.enumerated() {
+                for (idx, key) in speakerKeys.enumerated() {
                     let y = CGFloat(idx) * (rowHeight + rowPadding)
-                    let displayName = segments.first(where: { $0.speakerLabel == label })?.displayName ?? label
+                    let displayName = segments.first(where: { $0.effectiveSpeaker == key })?.displayName ?? key
                     let text = Text(displayName).font(.caption).foregroundColor(.secondary)
                     context.draw(
                         context.resolve(text),

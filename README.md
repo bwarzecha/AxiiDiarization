@@ -5,6 +5,7 @@ Native Swift speaker diarization using CoreML and Accelerate. Runs on-device on 
 - **5.3% DER** on VoxConverse (10s windows)
 - **~400x real-time** on Apple Silicon
 - Batch and streaming modes
+- Speaker identity tracking (pin, auto-match, enriched embeddings)
 - Speaker matching across recordings
 
 ## Installation
@@ -120,17 +121,58 @@ let updated = session.process()   // re-clustered with all data
 let final = session.finalize()
 ```
 
-### Speaker Matching
+### Speaker Identity Tracking
 
-The library provides a protocol + pure functions. Apps define their own profile type:
+Streaming sessions track speaker identity across `process()` calls. The library handles re-clustering internally — apps work with stable speaker identities, not raw cluster labels.
 
 ```swift
+// Define your profile type (library only needs id + embeddings)
 struct MyProfile: SpeakerProfile, Codable {
-    var name: String
-    var embeddings: [[Float]]  // only requirement from protocol
+    var id: String
+    var name: String            // app-owned metadata, not part of protocol
+    var embeddings: [[Float]]
 }
 
-let profiles: [MyProfile] = loadFromYourStorage()
+// Pre-load known speakers into a session
+let saved: [MyProfile] = loadFromDisk()
+let session = pipeline.createSession(knownSpeakers: saved)
+
+session.addAudio(chunk)
+let result = session.process()
+
+// Each segment tells you how the speaker was identified
+for seg in result.segments {
+    switch seg.identification {
+    case .unknown:
+        print("\(seg.speaker.label): \(seg.start)s - \(seg.end)s")
+    case .autoMatched(let speakerID, let confidence):
+        let name = saved.first { $0.id == speakerID }?.name ?? speakerID
+        print("\(name) (\(Int(confidence * 100))%): \(seg.start)s - \(seg.end)s")
+    case .pinned(let speakerID):
+        let name = saved.first { $0.id == speakerID }?.name ?? speakerID
+        print("\(name) [pinned]: \(seg.start)s - \(seg.end)s")
+    }
+}
+
+// Pin segments to a speaker (captures embeddings, survives re-clustering)
+let snapshot = result.segments
+    .filter { $0.speaker.label == "SPEAKER_02" }
+    .map { ($0.start, $0.end) }
+session.pinSegments(snapshot, toSpeaker: myProfile)
+
+// Export enriched embeddings after session
+let final = session.finalize()
+if let embs = final.enrichedEmbeddings(for: myProfile) {
+    myProfile.embeddings = embs
+    saveToDisk(myProfile)
+}
+```
+
+### Speaker Matching (Standalone)
+
+For batch (non-streaming) diarization, match speakers against profiles directly:
+
+```swift
 let matches = SpeakerMatcher.match(speakers: result.speakers, against: profiles)
 for match in matches {
     if let profile = match.profile {
@@ -171,6 +213,7 @@ Tests/AxiiDiarizationTests/
   ClusteringTests.swift          AHC clustering unit tests
   HelperTests.swift              Pipeline helper tests (activationsToSegments, maskAudio)
   SpeakerMatcherTests.swift      Matching + embedding math tests
+  SpeakerTrackingTests.swift     Identity tracking (pin, auto-match, enriched embeddings)
 
 eval/
   eval_swift.py                  DER benchmark against VoxConverse
@@ -243,7 +286,7 @@ The cross-recording evaluation uses the AMI Meeting Corpus Mix-Headset audio (al
 xcodebuild test -scheme AxiiDiarization -derivedDataPath .build/xcode -destination 'platform=macOS'
 ```
 
-40 tests covering clustering, pipeline helpers (activationsToSegments, maskAudio), and speaker matching (protocol, greedy assignment, embedding math). No model files required.
+50 tests covering clustering, pipeline helpers, speaker matching (protocol, greedy assignment, embedding math), and speaker identity tracking (identification types, enriched embeddings, registered speakers). No model files required.
 
 ## DiarUI Validation App
 
@@ -261,7 +304,11 @@ Features:
 - Per-segment transcription with Parakeet TDT v3
 - Synchronized playhead: timeline, transcript, and speaker panel all track current position
 - Click transcript line or timeline to seek; drag slider to scrub
-- Rename speakers and save profiles for cross-file matching
+- Speaker identity tracking: visual distinction between unknown, auto-matched, and pinned segments
+- Rename speakers to pin identity (with confidence display for auto-matched)
+- Unpin speakers to revert to auto-detection
+- Right-click transcript lines to reassign segments to a different speaker
+- Profile persistence with enriched embeddings for cross-file matching
 
 First run downloads the Parakeet model (~600MB). Profiles are saved to `~/Library/Application Support/DiarUI/profiles.json`.
 

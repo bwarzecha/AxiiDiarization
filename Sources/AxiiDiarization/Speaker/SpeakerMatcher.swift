@@ -5,10 +5,13 @@ import Foundation
 
 // MARK: - Protocol
 
-/// Minimal requirement for a speaker profile: stored voice embeddings.
+/// Minimal requirement for a speaker profile: identity + voice embeddings.
 /// Apps define their own concrete type (struct, CoreData entity, etc.)
-/// and conform to this protocol. The library only needs embeddings.
-public protocol SpeakerProfile {
+/// and conform to this protocol. The library only needs id + embeddings.
+/// Display name, metadata, etc. are app-owned concerns.
+public protocol SpeakerProfile: Sendable {
+    /// App-owned unique identifier. Any format: UUID string, database ID, URL path.
+    var id: String { get }
     var embeddings: [[Float]] { get }
 }
 
@@ -16,7 +19,7 @@ public protocol SpeakerProfile {
 
 /// Result of matching a diarization speaker against a known profile.
 /// Generic over the app's profile type — no casting needed.
-public struct SpeakerMatch<Profile: SpeakerProfile>: Sendable where Profile: Sendable {
+public struct SpeakerMatch<Profile: SpeakerProfile>: Sendable {
     /// The diarization speaker that was matched.
     public let speaker: Speaker
     /// Matched profile, nil if no profile exceeded the threshold.
@@ -45,7 +48,7 @@ public enum SpeakerMatcher {
         speakers: [Speaker],
         against profiles: [P],
         threshold: Float = 0.25
-    ) -> [SpeakerMatch<P>] where P: Sendable {
+    ) -> [SpeakerMatch<P>] {
         guard !speakers.isEmpty else { return [] }
         guard !profiles.isEmpty else {
             return speakers.map { SpeakerMatch(speaker: $0, profile: nil, confidence: 0) }

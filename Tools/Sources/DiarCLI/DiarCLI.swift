@@ -36,6 +36,18 @@ struct Run: ParsableCommand {
     @Option(name: .long, help: "Path to speaker profiles JSON file for matching")
     var profiles: String?
 
+    @Option(name: .long, help: "Min speaker activity ratio to extract embedding (default: 0.05)")
+    var minActiveRatio: Double = 0.05
+
+    @Option(name: .long, help: "Clustering cosine distance threshold (default: 0.5)")
+    var clusteringThreshold: Double = 0.5
+
+    @Option(name: .long, help: "Min embedding audio padding in seconds (default: 0.5)")
+    var minEmbPadding: Double = 0.5
+
+    @Option(name: .long, help: "Min embeddings per cluster; smaller clusters get absorbed (default: 1)")
+    var minClusterSize: Int = 1
+
     @Flag(name: .long, help: "Print detailed debug info for each pipeline stage")
     var verbose: Bool = false
 
@@ -48,7 +60,11 @@ struct Run: ParsableCommand {
         let pipeline = try DiarizationPipeline(
             sortformerModelPath: sortformerModel,
             embModelPath: embModel,
-            windowDuration: windowDuration
+            windowDuration: windowDuration,
+            clusteringThreshold: Float(clusteringThreshold),
+            minActiveRatio: Float(minActiveRatio),
+            minEmbPadding: minEmbPadding,
+            minClusterSize: minClusterSize
         )
         pipeline.verbose = verbose
 
@@ -154,7 +170,7 @@ struct ProfileSet: ParsableCommand {
             loaded[idx].embeddings.append(speakerData.embedding)
             print("Updated profile '\(name)' (\(loaded[idx].embeddings.count) embeddings)")
         } else {
-            let profile = CLIProfile(name: name, embeddings: [speakerData.embedding])
+            let profile = CLIProfile(id: name, name: name, embeddings: [speakerData.embedding])
             loaded.append(profile)
             print("Created profile '\(name)' with 1 embedding")
         }
@@ -166,6 +182,7 @@ struct ProfileSet: ParsableCommand {
 // MARK: - CLI Profile Type
 
 struct CLIProfile: Codable, SpeakerProfile {
+    var id: String
     var name: String
     var embeddings: [[Float]]
 

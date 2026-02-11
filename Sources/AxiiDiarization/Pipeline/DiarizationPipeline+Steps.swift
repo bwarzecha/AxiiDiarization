@@ -158,7 +158,7 @@ extension DiarizationPipeline {
                 var activeAudio = Self.maskAudio(
                     audio: chunkAudio, frameMask: activity, frameShift: frameShift
                 )
-                let minSamples = Int(Double(sampleRate) * 0.5)
+                let minSamples = Int(Double(sampleRate) * minEmbPadding)
                 if activeAudio.count < minSamples {
                     activeAudio += [Float](repeating: 0, count: minSamples - activeAudio.count)
                 }

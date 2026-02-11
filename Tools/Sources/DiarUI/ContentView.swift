@@ -136,7 +136,7 @@ struct ContentView: View {
                                 .padding(.top, 4)
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(line.displayName)
+                                Text(identificationPrefix(line) + line.displayName)
                                     .font(.caption)
                                     .fontWeight(.semibold)
                                     .foregroundColor(speakerColors[line.colorIndex % speakerColors.count])
@@ -153,6 +153,17 @@ struct ContentView: View {
                         .id(line.id)
                         .contentShape(Rectangle())
                         .onTapGesture { viewModel.seek(to: line.start) }
+                        .contextMenu {
+                            let others = uniqueSpeakerKeys().filter { $0 != line.effectiveSpeaker }
+                            ForEach(others, id: \.self) { otherKey in
+                                Button("Reassign to \(displayNameForSpeaker(otherKey))") {
+                                    viewModel.reassignSegment(
+                                        start: line.start, end: line.end,
+                                        toKey: otherKey
+                                    )
+                                }
+                            }
+                        }
                     }
                     .onChange(of: viewModel.activeLineID) { _, newID in
                         if let id = newID {
@@ -185,62 +196,101 @@ struct ContentView: View {
                     .foregroundStyle(.tertiary)
                     .font(.caption)
             } else {
-                let labels = uniqueSpeakerLabels()
-                ForEach(labels, id: \.self) { label in
-                    speakerRow(label: label)
+                let keys = uniqueSpeakerKeys()
+                ForEach(keys, id: \.self) { key in
+                    speakerRow(key: key)
                 }
             }
 
             Spacer()
 
-            if !viewModel.speakerNames.isEmpty {
+            let namedSpeakers = namedSpeakerMap()
+            if !namedSpeakers.isEmpty {
                 Divider()
                 Text("Profiles")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                ForEach(Array(viewModel.speakerNames.keys.sorted()), id: \.self) { label in
-                    if let name = viewModel.speakerNames[label] {
-                        Text("\(label) = \(name)")
-                            .font(.caption)
-                    }
+                ForEach(Array(namedSpeakers.keys.sorted()), id: \.self) { key in
+                    let name = namedSpeakers[key]!
+                    let embCount = viewModel.profileEmbeddingCount(for: name)
+                    Text("\(name) (\(embCount) emb.)")
+                        .font(.caption)
                 }
             }
         }
         .padding(.horizontal, 8)
     }
 
-    private func speakerRow(label: String) -> some View {
-        let isActive = viewModel.activeSpeaker == label
-        let idx = speakerIndex(label)
+    private func speakerRow(key: String) -> some View {
+        let isActive = viewModel.activeSpeaker == key
+        let idx = speakerIndex(key)
+        let kind = speakerIdentificationKind(key)
 
         return HStack {
             Circle()
                 .fill(speakerColors[idx % speakerColors.count])
                 .frame(width: 10, height: 10)
 
-            if editingSpeaker == label {
+            if editingSpeaker == key {
                 TextField("Name", text: $editingName, onCommit: {
                     if !editingName.isEmpty {
-                        viewModel.assignName(speakerLabel: label, name: editingName)
+                        viewModel.assignName(speakerKey: key, name: editingName)
                     }
                     editingSpeaker = nil
                 })
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 120)
             } else {
-                let displayName = viewModel.speakerNames[label] ?? label
-                Text(displayName)
-                    .fontWeight(isActive ? .bold : .medium)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(displayNameForSpeaker(key))
+                        .fontWeight(isActive ? .bold : .medium)
+                    switch kind {
+                    case .pinned:
+                        Text("Pinned")
+                            .font(.caption2)
+                            .foregroundStyle(.green)
+                    case .autoMatched:
+                        let conf = speakerConfidence(key)
+                        Text("Matched \(Int(conf * 100))%")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    case .unknown:
+                        Text("Unknown")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
 
             Spacer()
 
-            Button("Rename") {
-                editingName = viewModel.speakerNames[label] ?? ""
-                editingSpeaker = label
+            Menu {
+                Button("Rename") {
+                    let current = displayNameForSpeaker(key)
+                    editingName = current == key ? "" : current
+                    editingSpeaker = key
+                }
+
+                if kind == .pinned {
+                    Button("Unpin", role: .destructive) {
+                        viewModel.unpinSpeaker(key: key)
+                    }
+                }
+
+                let others = uniqueSpeakerKeys().filter { $0 != key }
+                if !others.isEmpty {
+                    Divider()
+                    ForEach(others, id: \.self) { otherKey in
+                        Button("Merge into \(displayNameForSpeaker(otherKey))") {
+                            viewModel.mergeSpeaker(sourceKey: key, intoKey: otherKey)
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.caption)
             }
             .buttonStyle(.borderless)
-            .font(.caption)
         }
         .padding(.vertical, 2)
         .padding(.horizontal, 4)
@@ -252,13 +302,50 @@ struct ContentView: View {
 
     // MARK: - Helpers
 
-    private func uniqueSpeakerLabels() -> [String] {
-        let labels = Set(viewModel.segments.map { $0.speakerLabel })
-        return labels.sorted()
+    private func displayNameForSpeaker(_ key: String) -> String {
+        viewModel.segments.first(where: { $0.effectiveSpeaker == key })?.displayName ?? key
     }
 
-    private func speakerIndex(_ label: String) -> Int {
-        uniqueSpeakerLabels().firstIndex(of: label) ?? 0
+    private func speakerIdentificationKind(_ key: String) -> IdentificationKind {
+        viewModel.segments.first(where: { $0.effectiveSpeaker == key })?.identificationKind ?? .unknown
+    }
+
+    private func identificationPrefix(_ line: TranscriptLine) -> String {
+        switch line.identificationKind {
+        case .pinned: "\u{2713} "
+        case .autoMatched: "(\(Int((line.confidence ?? 0) * 100))%) "
+        case .unknown: ""
+        }
+    }
+
+    private func speakerConfidence(_ key: String) -> Float {
+        viewModel.segments.first(where: {
+            $0.effectiveSpeaker == key && $0.identificationKind == .autoMatched
+        })?.confidence ?? 0
+    }
+
+    private func namedSpeakerMap() -> [String: String] {
+        var map = [String: String]()
+        for seg in viewModel.segments where seg.displayName != seg.effectiveSpeaker {
+            map[seg.effectiveSpeaker] = seg.displayName
+        }
+        return map
+    }
+
+    private func uniqueSpeakerKeys() -> [String] {
+        var seen = Set<String>()
+        var keys = [String]()
+        for seg in viewModel.segments {
+            let key = seg.effectiveSpeaker
+            if seen.insert(key).inserted {
+                keys.append(key)
+            }
+        }
+        return keys
+    }
+
+    private func speakerIndex(_ key: String) -> Int {
+        uniqueSpeakerKeys().firstIndex(of: key) ?? 0
     }
 
     private func formatTime(_ seconds: Double) -> String {

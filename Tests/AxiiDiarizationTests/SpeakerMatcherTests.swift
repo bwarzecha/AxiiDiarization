@@ -6,6 +6,7 @@ import Foundation
 
 // Test profile conforming to SpeakerProfile protocol
 struct TestProfile: SpeakerProfile, Sendable {
+    let id: String
     let name: String
     var embeddings: [[Float]]
 }
@@ -103,7 +104,7 @@ struct SpeakerMatcherTests {
     @Test("Perfect match returns confidence near 1.0")
     func matchPerfect() {
         let speakers = [Speaker(label: "SPEAKER_00", embedding: [1, 0, 0])]
-        let profiles = [TestProfile(name: "Alice", embeddings: [[1, 0, 0]])]
+        let profiles = [TestProfile(id: "alice", name: "Alice", embeddings: [[1, 0, 0]])]
         let matches = SpeakerMatcher.match(speakers: speakers, against: profiles)
         #expect(matches.count == 1)
         #expect(matches[0].profile?.name == "Alice")
@@ -113,7 +114,7 @@ struct SpeakerMatcherTests {
     @Test("Orthogonal speakers don't match (below threshold)")
     func matchOrthogonal() {
         let speakers = [Speaker(label: "SPEAKER_00", embedding: [1, 0, 0])]
-        let profiles = [TestProfile(name: "Alice", embeddings: [[0, 1, 0]])]
+        let profiles = [TestProfile(id: "alice", name: "Alice", embeddings: [[0, 1, 0]])]
         let matches = SpeakerMatcher.match(speakers: speakers, against: profiles)
         #expect(matches[0].profile == nil)
         #expect(matches[0].confidence == 0)
@@ -132,7 +133,7 @@ struct SpeakerMatcherTests {
 
     @Test("Empty speakers returns empty")
     func matchNoSpeakers() {
-        let profiles = [TestProfile(name: "Alice", embeddings: [[1, 0, 0]])]
+        let profiles = [TestProfile(id: "alice", name: "Alice", embeddings: [[1, 0, 0]])]
         let matches = SpeakerMatcher.match(speakers: [], against: profiles)
         #expect(matches.isEmpty)
     }
@@ -144,7 +145,7 @@ struct SpeakerMatcherTests {
             Speaker(label: "SPEAKER_00", embedding: [1.0, 0.1, 0]),
             Speaker(label: "SPEAKER_01", embedding: [0.9, 0.2, 0]),
         ]
-        let profiles = [TestProfile(name: "Alice", embeddings: [[1, 0, 0]])]
+        let profiles = [TestProfile(id: "alice", name: "Alice", embeddings: [[1, 0, 0]])]
         let matches = SpeakerMatcher.match(speakers: speakers, against: profiles)
         let matched = matches.filter { $0.profile != nil }
         #expect(matched.count == 1)
@@ -157,8 +158,8 @@ struct SpeakerMatcherTests {
             Speaker(label: "SPEAKER_01", embedding: [0, 1, 0]),
         ]
         let profiles = [
-            TestProfile(name: "Alice", embeddings: [[1, 0, 0]]),
-            TestProfile(name: "Bob", embeddings: [[0, 1, 0]]),
+            TestProfile(id: "alice", name: "Alice", embeddings: [[1, 0, 0]]),
+            TestProfile(id: "bob", name: "Bob", embeddings: [[0, 1, 0]]),
         ]
         let matches = SpeakerMatcher.match(speakers: speakers, against: profiles)
         let names = Set(matches.compactMap { $0.profile?.name })
@@ -168,7 +169,7 @@ struct SpeakerMatcherTests {
     @Test("Custom threshold affects matching")
     func matchCustomThreshold() {
         let speakers = [Speaker(label: "SPEAKER_00", embedding: [1, 0.5, 0])]
-        let profiles = [TestProfile(name: "Alice", embeddings: [[1, 0, 0]])]
+        let profiles = [TestProfile(id: "alice", name: "Alice", embeddings: [[1, 0, 0]])]
 
         // Default threshold (0.25) should match
         let matchLow = SpeakerMatcher.match(speakers: speakers, against: profiles, threshold: 0.25)
@@ -186,8 +187,8 @@ struct SpeakerMatcherTests {
             Speaker(label: "SPEAKER_01", embedding: [1, 0, 0]),      // perfect match
         ]
         let profiles = [
-            TestProfile(name: "Alice", embeddings: [[1, 0, 0]]),
-            TestProfile(name: "Bob", embeddings: [[0.5, 0.5, 0]]),
+            TestProfile(id: "alice", name: "Alice", embeddings: [[1, 0, 0]]),
+            TestProfile(id: "bob", name: "Bob", embeddings: [[0.5, 0.5, 0]]),
         ]
         let matches = SpeakerMatcher.match(speakers: speakers, against: profiles)
         #expect(matches[0].confidence >= matches[1].confidence)
@@ -197,7 +198,7 @@ struct SpeakerMatcherTests {
     func matchMultipleEmbeddings() {
         let speakers = [Speaker(label: "SPEAKER_00", embedding: [1, 0, 0])]
         // Profile has embeddings near [1,0,0] — centroid should be close
-        let profiles = [TestProfile(name: "Alice", embeddings: [
+        let profiles = [TestProfile(id: "alice", name: "Alice", embeddings: [
             [0.9, 0.1, 0], [1.0, 0, 0], [0.95, 0.05, 0],
         ])]
         let matches = SpeakerMatcher.match(speakers: speakers, against: profiles)

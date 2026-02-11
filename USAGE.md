@@ -83,8 +83,9 @@ print("\(result.speakers.count) speakers detected")
 
 **Output types:**
 
-- `DiarizationResult.segments` — array of `DiarizationSegment`, sorted chronologically. Each segment has `.start`, `.end` (seconds), and `.speaker`.
+- `DiarizationResult.segments` — array of `DiarizationSegment`, sorted chronologically. Each segment has `.start`, `.end` (seconds), `.speaker`, and `.identification` (`.unknown`, `.autoMatched`, or `.pinned`).
 - `DiarizationResult.speakers` — array of unique `Speaker` objects. Each has `.label` ("SPEAKER_00", "SPEAKER_01", ...) and `.embedding` (256-dim float vector).
+- `DiarizationResult.enrichedEmbeddings(for:)` — returns enriched embeddings for a registered speaker profile (see Step 5).
 
 Processing speed is ~400x real-time on Apple Silicon (a 10-minute file processes in ~1.5s).
 
@@ -125,7 +126,7 @@ let finalResult = session.finalize()
 - `finalize()` processes any remaining complete windows and returns the final result.
 - Feed chunks of any size — the session internally tracks which windows have been processed.
 
-DiarUI feeds 15s chunks with a 50ms timer between feeds to keep the UI responsive. See [DiarUIViewModel.swift:174-230](Tools/Sources/DiarUI/DiarUIViewModel.swift#L174-L230).
+DiarUI feeds 15s chunks with a 50ms timer between feeds to keep the UI responsive. See [DiarUIViewModel.swift:192-260](Tools/Sources/DiarUI/DiarUIViewModel.swift#L192-L260).
 
 ## Step 4: Working with Results
 
@@ -135,9 +136,10 @@ Each `DiarizationSegment` represents a contiguous speech region by one speaker:
 
 ```swift
 for segment in result.segments {
-    segment.start    // Double — start time in seconds
-    segment.end      // Double — end time in seconds
-    segment.speaker  // Speaker — who is speaking
+    segment.start           // Double — start time in seconds
+    segment.end             // Double — end time in seconds
+    segment.speaker         // Speaker — raw cluster info (label + embedding)
+    segment.identification  // SpeakerIdentification — .unknown, .autoMatched, or .pinned
 }
 ```
 
@@ -186,26 +188,114 @@ for group in groupConsecutive(result.segments) {
 }
 ```
 
-## Step 5: Speaker Matching Across Recordings
+## Step 5: Speaker Identity Tracking
 
-The library provides `SpeakerMatcher` for identifying the same person across different recordings. Apps define their own profile type.
+The library tracks speaker identity across streaming `process()` calls. Apps define a profile type conforming to `SpeakerProfile` — the protocol requires `id` (a stable string identifier) and `embeddings`:
 
 ### Define a Profile Type
 
-Conform to `SpeakerProfile` — the only requirement is an `embeddings` property:
-
 ```swift
 struct MyProfile: SpeakerProfile, Codable, Sendable {
-    var name: String
-    var embeddings: [[Float]]  // accumulated voice embeddings
+    var id: String              // stable identifier (UUID string, database ID, etc.)
+    var name: String            // app-owned — not part of the protocol
+    var embeddings: [[Float]]   // voice embeddings for matching
 }
 ```
 
-### Match Speakers Against Profiles
+The library only uses `id` and `embeddings`. Display name, metadata, and storage are app concerns.
+
+### Pre-load Known Speakers
+
+Pass saved profiles when creating a session. The library auto-matches speakers against them:
 
 ```swift
-let profiles: [MyProfile] = loadProfiles()  // your storage
+let saved: [MyProfile] = loadProfiles()
+let session = pipeline.createSession(knownSpeakers: saved)
 
+session.addAudio(chunk)
+let result = session.process()
+```
+
+### Read Identification on Segments
+
+Every segment carries a `SpeakerIdentification` enum:
+
+```swift
+for seg in result.segments {
+    switch seg.identification {
+    case .unknown:
+        // Clustering only — no registered speaker matched
+        print("\(seg.speaker.label): \(seg.start)s - \(seg.end)s")
+    case .autoMatched(let speakerID, let confidence):
+        // Cluster centroid matched a registered speaker
+        let name = saved.first { $0.id == speakerID }?.name ?? speakerID
+        print("\(name) (\(Int(confidence * 100))%): \(seg.start)s - \(seg.end)s")
+    case .pinned(let speakerID):
+        // User confirmed — pinned by time range, survives re-clustering
+        let name = saved.first { $0.id == speakerID }?.name ?? speakerID
+        print("\(name) [pinned]: \(seg.start)s - \(seg.end)s")
+    }
+}
+```
+
+### Pin Segments to a Speaker
+
+When a user identifies a speaker, snapshot the time ranges and pin them. The library captures chunk embeddings from overlapping time ranges into the speaker's profile:
+
+```swift
+// Snapshot time ranges at edit-start (labels may shuffle later — time ranges don't)
+let snapshot = result.segments
+    .filter { $0.speaker.label == "SPEAKER_02" }
+    .map { ($0.start, $0.end) }
+
+// Pin to a profile — auto-registers if not already known
+let charlie = MyProfile(id: UUID().uuidString, name: "Charlie", embeddings: [])
+session.pinSegments(snapshot, toSpeaker: charlie)
+
+// Next process() call: pinned segments stay pinned, other segments may auto-match
+let updated = session.process()
+```
+
+Pinned segments are sacred — they survive re-clustering. The captured embeddings also enable auto-matching for future `process()` calls.
+
+### Correct a Wrong Match
+
+If a segment is wrongly auto-detected, pin it to the right speaker:
+
+```swift
+session.pinSegments([(8.0, 8.20)], toSpeaker: charlieProfile)
+// Captures embedding → improves Charlie's profile for future matching
+```
+
+### Unpin Segments
+
+To revert pinned segments back to auto-detection:
+
+```swift
+session.unpinSegments([(8.0, 8.20)])
+```
+
+### Export Enriched Embeddings
+
+After a session, export enriched embeddings (original + captured from pins) back to your profiles:
+
+```swift
+let final = session.finalize()
+for i in 0..<profiles.count {
+    if let embs = final.enrichedEmbeddings(for: profiles[i]) {
+        profiles[i].embeddings = embs
+    }
+}
+saveProfiles(profiles, to: "profiles.json")
+```
+
+Each session enriches profiles with new embeddings from pinned segments. More embeddings = better matching in future sessions.
+
+### Standalone Matching (Batch Mode)
+
+For batch (non-streaming) diarization, match speakers directly with `SpeakerMatcher`:
+
+```swift
 let matches = SpeakerMatcher.match(
     speakers: result.speakers,
     against: profiles,
@@ -222,24 +312,6 @@ for match in matches {
 ```
 
 `match()` uses greedy assignment — each profile matches at most one speaker. Results are sorted by confidence (highest first).
-
-### Build Profiles from Diarization Results
-
-When a user identifies a speaker, save their embedding to a profile:
-
-```swift
-func assignName(speaker: Speaker, name: String, profiles: inout [MyProfile]) {
-    if let idx = profiles.firstIndex(where: { $0.name == name }) {
-        // Add embedding to existing profile (improves matching over time)
-        profiles[idx].embeddings.append(speaker.embedding)
-    } else {
-        // Create new profile
-        profiles.append(MyProfile(name: name, embeddings: [speaker.embedding]))
-    }
-}
-```
-
-More embeddings per profile = better matching accuracy. The matcher computes a centroid from all stored embeddings.
 
 ### Embedding Utilities
 
@@ -313,9 +385,76 @@ for segment in result.segments {
 
 // 6. Save new speaker embedding to profile
 if let newSpeaker = result.speakers.first(where: { nameMap[$0.label] == nil }) {
-    profiles.append(MyProfile(name: "New Person", embeddings: [newSpeaker.embedding]))
+    let newProfile = MyProfile(
+        id: UUID().uuidString, name: "New Person",
+        embeddings: [newSpeaker.embedding]
+    )
+    profiles.append(newProfile)
     saveProfiles(profiles, to: "profiles.json")
 }
+```
+
+## Complete Example: Streaming + Identity Tracking
+
+```swift
+import AxiiDiarization
+
+// 1. Load pipeline + saved profiles
+let pipeline = try DiarizationPipeline(
+    sortformerModelPath: "Models/sortformer_4spk_v21.mlpackage",
+    embModelPath: "Models/wespeaker_resnet34.mlpackage",
+    windowDuration: 10.0
+)
+var profiles: [MyProfile] = loadProfiles(from: "profiles.json")
+
+// 2. Create session with known speakers
+let session = pipeline.createSession(knownSpeakers: profiles)
+
+// 3. Feed audio in chunks
+let samples: [Float] = try loadAudio(url: URL(fileURLWithPath: "meeting.wav"))
+let chunkSize = Int(15.0 * 16000.0)
+var offset = 0
+
+while offset < samples.count {
+    let end = min(offset + chunkSize, samples.count)
+    session.addAudio(Array(samples[offset..<end]))
+    offset = end
+
+    let result = (offset >= samples.count)
+        ? session.finalize()    // last chunk
+        : session.process()     // intermediate
+
+    // 4. Display with identity info
+    for seg in result.segments {
+        switch seg.identification {
+        case .unknown:
+            print("\(seg.speaker.label): \(seg.start)s - \(seg.end)s")
+        case .autoMatched(let id, let conf):
+            let name = profiles.first { $0.id == id }?.name ?? id
+            print("\(name) (\(Int(conf * 100))%): \(seg.start)s - \(seg.end)s")
+        case .pinned(let id):
+            let name = profiles.first { $0.id == id }?.name ?? id
+            print("\(name) [pinned]: \(seg.start)s - \(seg.end)s")
+        }
+    }
+}
+
+// 5. User identifies a speaker mid-session
+let snapshot = session.process().segments
+    .filter { $0.speaker.label == "SPEAKER_01" }
+    .map { ($0.start, $0.end) }
+let alice = MyProfile(id: UUID().uuidString, name: "Alice", embeddings: [])
+session.pinSegments(snapshot, toSpeaker: alice)
+profiles.append(alice)
+
+// 6. Export enriched embeddings
+let final = session.finalize()
+for i in 0..<profiles.count {
+    if let embs = final.enrichedEmbeddings(for: profiles[i]) {
+        profiles[i].embeddings = embs
+    }
+}
+saveProfiles(profiles, to: "profiles.json")
 ```
 
 ## Tips
