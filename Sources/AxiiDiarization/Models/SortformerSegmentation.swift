@@ -6,7 +6,6 @@
 // Output: speaker_probs (1, T/8, 4) — sigmoid probabilities per speaker per frame
 
 import CoreML
-@preconcurrency import MLX
 import Foundation
 
 public class SortformerSegmentation: @unchecked Sendable {
@@ -112,13 +111,9 @@ public class SortformerSegmentation: @unchecked Sendable {
         let maxVal = audio.map { abs($0) }.max() ?? 0
         let normalized = audio.map { $0 / (maxVal + 1e-05) }
 
-        // Compute mel features
-        let waveform = MLXArray(normalized)
-        let mel = NeMoFBank.compute(waveform)
-        MLX.eval(mel)
-
-        let melFrameCount = mel.shape[1]
-        let melData: [Float] = mel.asArray(Float.self)
+        // Compute mel features: returns flat (128 * T) features-first
+        let melData = NeMoFBank.compute(normalized)
+        let melFrameCount = melData.count / NeMoFBank.numMelBins
 
         // Run CoreML prediction
         let (flatProbs, validFrames) = try predict(melFeatures: melData, melFrameCount: melFrameCount)

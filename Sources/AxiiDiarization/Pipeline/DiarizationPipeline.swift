@@ -1,9 +1,7 @@
 // Full speaker diarization pipeline.
 // Sliding window segmentation -> embedding extraction -> clustering -> reconstruction.
-// Supports both PyanNet (MLX) and Sortformer (CoreML) segmentation backends.
+// Uses Sortformer (CoreML) segmentation + ResNet34 (CoreML) embeddings.
 
-import MLX
-import MLXNN
 import Foundation
 
 // MARK: - Public Types
@@ -47,76 +45,28 @@ let minActiveRatio: Float = 0.2
 let minSegmentDuration: Double = 0.1
 let sigmoidThreshold: Float = 0.5
 
-/// Post-ResNet time dimension: 3 stride-2 Conv2d layers each halve time.
-func postConvTime(_ t: Int) -> Int {
-    var t = t
-    for _ in 0..<3 { t = (t - 1) / 2 + 1 }
-    return t
-}
-
 // MARK: - Pipeline
 
 public class DiarizationPipeline {
-    // Segmentation backend (one or the other)
-    let pyannetModel: PyanNet?
-    let sortformerModel: SortformerSegmentation?
-
-    let embModelMLX: ResNet34Embedding?
-    let embModelCoreML: ResNet34CoreML?
+    let sortformerModel: SortformerSegmentation
+    let embModel: ResNet34CoreML
     public var verbose: Bool = false
 
-    // Pipeline parameters (differ by backend)
     let numLocalSpeakers: Int
     let windowDuration: Double
     let stepRatio: Double
 
-    /// PyanNet pipeline (MLX segmentation + MLX embeddings)
-    public init(segWeightsPath: String, embWeightsPath: String) throws {
-        self.numLocalSpeakers = 3
-        self.windowDuration = 10.0
-        self.stepRatio = 0.1
-        self.sortformerModel = nil
-        self.embModelCoreML = nil
-
-        let segModel = PyanNet()
-        self.pyannetModel = segModel
-        let embModel = ResNet34Embedding()
-        self.embModelMLX = embModel
-        try WeightLoader.load(path: segWeightsPath, into: segModel)
-        try WeightLoader.load(path: embWeightsPath, into: embModel)
-
-        segModel.train(false)
-        embModel.train(false)
-        Memory.cacheLimit = 4 * 1024 * 1024 * 1024
-        segModel.sincnet.sincfb.precomputeFilters()
-    }
-
-    /// Sortformer pipeline (CoreML segmentation, MLX or CoreML embeddings)
+    /// Sortformer pipeline (CoreML segmentation + CoreML embeddings)
     public init(
         sortformerModelPath: String,
-        embWeightsPath: String? = nil,
-        embModelPath: String? = nil,
+        embModelPath: String,
         windowDuration: Double = 30.0
     ) throws {
         self.numLocalSpeakers = SortformerSegmentation.numSpeakers
         self.windowDuration = windowDuration
         self.stepRatio = 0.5
-        self.pyannetModel = nil
-
         self.sortformerModel = try SortformerSegmentation(modelPath: sortformerModelPath)
-
-        if let coremlPath = embModelPath {
-            self.embModelCoreML = try ResNet34CoreML(modelPath: coremlPath)
-            self.embModelMLX = nil
-        } else if let mlxPath = embWeightsPath {
-            let embModel = ResNet34Embedding()
-            try WeightLoader.load(path: mlxPath, into: embModel)
-            embModel.train(false)
-            self.embModelMLX = embModel
-            self.embModelCoreML = nil
-        } else {
-            throw PipelineError.noEmbeddingModel
-        }
+        self.embModel = try ResNet34CoreML(modelPath: embModelPath)
     }
 
     func log(_ message: String) {
@@ -127,12 +77,7 @@ public class DiarizationPipeline {
         let duration = Double(audio.count) / Double(sampleRate)
 
         // Step 1: Per-chunk segmentation
-        let chunks: [ChunkData]
-        if sortformerModel != nil {
-            chunks = segmentChunksSortformer(audio: audio)
-        } else {
-            chunks = segmentChunksPyanNet(audio: audio)
-        }
+        let chunks = segmentChunksSortformer(audio: audio)
         guard let first = chunks.first else {
             return DiarizationResult(segments: [], speakers: [])
         }
@@ -362,13 +307,3 @@ public class DiarizationPipeline {
     }
 }
 
-enum PipelineError: Error, LocalizedError {
-    case noEmbeddingModel
-
-    var errorDescription: String? {
-        switch self {
-        case .noEmbeddingModel:
-            return "Either embWeightsPath or embModelPath must be provided"
-        }
-    }
-}

@@ -1,7 +1,6 @@
 // Agglomerative Hierarchical Clustering with centroid linkage.
 // Replaces scipy.cluster.hierarchy.linkage(method="centroid").
 
-import MLX
 import Foundation
 
 public enum Clustering {

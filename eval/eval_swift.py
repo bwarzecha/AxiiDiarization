@@ -22,9 +22,8 @@ from pathlib import Path
 from dataclasses import dataclass
 
 CLI = ".build/xcode/Build/Products/Release/DiarCLI"
-SEG_WEIGHTS = "Models/segmentation_pyannet.safetensors"
 SORTFORMER_MODEL = "Models/sortformer_4spk_v21.mlpackage"
-EMB_WEIGHTS = "Models/wespeaker_resnet34.safetensors"
+EMB_MODEL = "Models/wespeaker_resnet34.mlpackage"
 TEST_DATA = Path(__file__).resolve().parent.parent / "TestData"
 RESULTS_DIR = Path("eval_results")
 BASELINE_FILE = RESULTS_DIR / "baseline.json"
@@ -51,25 +50,14 @@ def load_rttm(rttm_path: Path) -> list[Segment]:
     return sorted(segments, key=lambda s: s.start)
 
 
-EMB_MODEL = "Models/wespeaker_resnet34.mlpackage"
-
-
-def run_swift(wav_path: Path, pipeline: str = "pyannet",
+def run_swift(wav_path: Path,
               emb_model: str | None = None,
               window_duration: float | None = None) -> list[Segment]:
-    if pipeline == "sortformer":
-        cmd = [CLI, "run", str(wav_path),
-               "--sortformer-model", SORTFORMER_MODEL]
-        if emb_model:
-            cmd += ["--emb-model", emb_model]
-        else:
-            cmd += ["--emb-weights", EMB_WEIGHTS]
-        if window_duration is not None:
-            cmd += ["--window-duration", str(window_duration)]
-    else:
-        cmd = [CLI, "run", str(wav_path),
-               "--seg-weights", SEG_WEIGHTS,
-               "--emb-weights", EMB_WEIGHTS]
+    cmd = [CLI, "run", str(wav_path),
+           "--sortformer-model", SORTFORMER_MODEL,
+           "--emb-model", emb_model or EMB_MODEL]
+    if window_duration is not None:
+        cmd += ["--window-duration", str(window_duration)]
     result = subprocess.run(
         cmd, capture_output=True, text=True, timeout=600,
     )
@@ -218,7 +206,6 @@ def print_comparison(results: list[dict], baseline: dict | None):
     print("-" * 100)
     summary = f"\nMean DER: {avg_der:.1f}%  Speaker count correct: {correct}/{n}"
     if has_baseline:
-        # Compute baseline mean only over the files we just ran
         bl_ders = [
             baseline["files"][r["file_id"]]["der_pct"]
             for r in results if r["file_id"] in baseline["files"]
@@ -229,7 +216,6 @@ def print_comparison(results: list[dict], baseline: dict | None):
             sign = "+" if delta > 0 else ""
             summary += f"  (baseline: {bl_mean:.1f}%, delta: {sign}{delta:.1f}%)"
     print(summary)
-    print(f"Target: < 11.8% (Python baseline: 9.8%)")
     print("=" * 100)
 
 
@@ -240,14 +226,10 @@ def main():
                         help="Run only files from this category")
     parser.add_argument("--files", type=str, default=None,
                         help="Comma-separated file IDs (default: all)")
-    parser.add_argument("--pipeline", type=str, default="pyannet",
-                        choices=["pyannet", "sortformer"],
-                        help="Segmentation backend (default: pyannet)")
     parser.add_argument("--emb-model", type=str, default=None,
-                        help="Path to CoreML embedding model (.mlpackage). "
-                             "If provided with --pipeline sortformer, uses CoreML for embeddings.")
+                        help="Path to CoreML embedding model (.mlpackage)")
     parser.add_argument("--window-duration", type=float, default=None,
-                        help="Sortformer sliding window duration in seconds (default: 30)")
+                        help="Sliding window duration in seconds (default: 30)")
     parser.add_argument("--save-baseline", action="store_true",
                         help="Save current results as the baseline for future comparison")
     args = parser.parse_args()
@@ -271,14 +253,14 @@ def main():
         print("No test files found")
         sys.exit(1)
 
-    print(f"Evaluating Swift pipeline ({args.pipeline}) on {len(test_files)} VoxConverse files\n")
+    print(f"Evaluating Swift pipeline (Sortformer + CoreML) on {len(test_files)} VoxConverse files\n")
 
     results = []
     for wav_path, rttm_path, category in test_files:
         print(f"  [{category}] {wav_path.stem}...", end=" ", flush=True)
         t0 = time.time()
 
-        hyp_segments = run_swift(wav_path, pipeline=args.pipeline,
+        hyp_segments = run_swift(wav_path,
                                   emb_model=args.emb_model,
                                   window_duration=args.window_duration)
         gt_segments = load_rttm(rttm_path)

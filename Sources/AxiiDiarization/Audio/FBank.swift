@@ -2,8 +2,7 @@
 // Matches pyannote's WeSpeaker defaults:
 //   16kHz, 80 mel bins, 25ms frames, 10ms shift, preemphasis 0.97
 
-@preconcurrency import MLX
-import MLXFFT
+import Accelerate
 import Foundation
 
 public struct FBank {
@@ -14,7 +13,7 @@ public struct FBank {
     public static let preemphasis: Float = 0.97
     public static let lowFreq: Float = 20.0
 
-    // Derived constants (computed once from the statics above)
+    // Derived constants
     private static let frameLength: Int = Int(Float(sampleRate) * frameLengthMs / 1000.0)  // 400
     private static let frameShiftSamples: Int = Int(Float(sampleRate) * frameShiftMs / 1000.0)  // 160
     private static let fftSize: Int = {
@@ -23,15 +22,19 @@ public struct FBank {
         return size  // 512
     }()
 
-    private static let hammingWindow: MLXArray = {
-        let n = MLXArray((0..<frameLength).map { Float($0) })
-        return 0.54 - 0.46 * cos(2 * Float.pi * n / Float(frameLength - 1))
+    private static let hammingWindow: [Float] = {
+        var w = [Float](repeating: 0, count: frameLength)
+        vDSP_hamm_window(&w, vDSP_Length(frameLength), 0)
+        return w
     }()
 
-    private static let frameOffsets: MLXArray =
-        MLXArray((0..<frameLength).map { Int32($0) })
+    /// FFT setup (reused across calls).
+    nonisolated(unsafe) private static let fftSetup: vDSP.FFT<DSPSplitComplex> = {
+        let log2n = vDSP_Length(log2(Float(fftSize)))
+        return vDSP.FFT(log2n: log2n, radix: .radix2, ofType: DSPSplitComplex.self)!
+    }()
 
-    private static let cachedMelFilters: MLXArray = {
+    private static let cachedMelFilters: [Float] = {
         let nyquist = Float(sampleRate) / 2.0
         return kaldiMelFilterbank(
             numMelBins: numMelBins, fftSize: fftSize,
@@ -40,69 +43,127 @@ public struct FBank {
     }()
 
     /// Compute mel filterbank features matching Kaldi/torchaudio.
-    /// - Parameter waveform: (samples,) float32 audio at 16kHz
-    /// - Returns: (numFrames, 80) float32 log-mel features
-    public static func compute(_ waveform: MLXArray) -> MLXArray {
-        let scaled = waveform * Float(1 << 15)
+    /// - Parameter waveform: float32 audio at 16kHz
+    /// - Returns: flat (numFrames * 80) log-mel features (frames-first)
+    public static func compute(_ waveform: [Float]) -> [Float] {
+        // Scale by 2^15 (Kaldi convention)
+        let scale: Float = Float(1 << 15)
+        var scaled = [Float](repeating: 0, count: waveform.count)
+        vDSP_vsmul(waveform, 1, [scale], &scaled, 1, vDSP_Length(waveform.count))
 
-        let numSamples = scaled.shape[0]
+        let numSamples = scaled.count
         let numFrames = max(0, (numSamples - frameLength) / frameShiftSamples + 1)
-        guard numFrames > 0 else {
-            return MLXArray.zeros([0, numMelBins])
+        guard numFrames > 0 else { return [] }
+
+        let halfN = fftSize / 2
+        let numFFTBins = halfN  // Kaldi drops DC bin
+        var realBuf = [Float](repeating: 0, count: halfN)
+        var imagBuf = [Float](repeating: 0, count: halfN)
+
+        // Power spectrum: (numFrames, fftSize/2) — no DC bin
+        var powerSpec = [Float](repeating: 0, count: numFrames * numFFTBins)
+
+        for f in 0..<numFrames {
+            let start = f * frameShiftSamples
+
+            // Extract frame with preemphasis
+            var frame = [Float](repeating: 0, count: fftSize)
+            frame[0] = scaled[start] - preemphasis * scaled[start]
+            for i in 1..<frameLength {
+                frame[i] = scaled[start + i] - preemphasis * scaled[start + i - 1]
+            }
+
+            // Apply Hamming window
+            vDSP_vmul(frame, 1, hammingWindow, 1, &frame, 1, vDSP_Length(frameLength))
+
+            // FFT
+            realBuf.withUnsafeMutableBufferPointer { realPtr in
+                imagBuf.withUnsafeMutableBufferPointer { imagPtr in
+                    var splitComplex = DSPSplitComplex(
+                        realp: realPtr.baseAddress!, imagp: imagPtr.baseAddress!
+                    )
+                    frame.withUnsafeBufferPointer { framePtr in
+                        framePtr.baseAddress!.withMemoryRebound(
+                            to: DSPComplex.self, capacity: halfN
+                        ) { complexPtr in
+                            vDSP_ctoz(complexPtr, 2, &splitComplex, 1, vDSP_Length(halfN))
+                        }
+                    }
+                    fftSetup.forward(input: splitComplex, output: &splitComplex)
+
+                    // Power spectrum (skip DC, Kaldi convention)
+                    // k=1..halfN-1 from real/imag, Nyquist from imag[0]
+                    let dstOffset = f * numFFTBins
+                    for k in 1..<halfN {
+                        powerSpec[dstOffset + k - 1] = realPtr[k] * realPtr[k] + imagPtr[k] * imagPtr[k]
+                    }
+                    powerSpec[dstOffset + halfN - 1] = imagPtr[0] * imagPtr[0]  // Nyquist
+                }
+            }
         }
 
-        // Extract frames using stride tricks
-        let indices = MLXArray((0..<numFrames).map { Int32($0 * frameShiftSamples) })
-        // frameIndices: (numFrames, frameLength)
-        let frameIndices = expandedDimensions(indices, axis: 1) + expandedDimensions(frameOffsets, axis: 0)
-        var frames = scaled[frameIndices]  // (numFrames, frameLength)
+        // Apply mel filterbank: (numFrames, fftSize/2) @ (numMelBins, fftSize/2)^T
+        // cachedMelFilters is (numMelBins, numFFTBins) row-major
+        var melEnergies = [Float](repeating: 0, count: numFrames * numMelBins)
+        cblas_sgemm(
+            CblasRowMajor, CblasNoTrans, CblasTrans,
+            Int32(numFrames), Int32(numMelBins), Int32(numFFTBins),
+            1.0,
+            powerSpec, Int32(numFFTBins),
+            cachedMelFilters, Int32(numFFTBins),
+            0.0,
+            &melEnergies, Int32(numMelBins)
+        )
 
-        // Preemphasis
-        let firstSample = frames[0..., 0..<1]
-        let restOriginal = frames[0..., 1...]
-        let restPrevious = frames[0..., 0..<(frameLength - 1)]
-        frames = concatenated([
-            firstSample - preemphasis * firstSample,
-            restOriginal - preemphasis * restPrevious
-        ], axis: 1)
+        // Floor and log
+        for i in 0..<melEnergies.count {
+            melEnergies[i] = logf(max(melEnergies[i], Float.leastNormalMagnitude))
+        }
 
-        // Apply window + FFT -> power spectrum
-        frames = frames * hammingWindow
-        let padded = MLX.padded(frames, widths: [0, [0, fftSize - frameLength]] as [IntOrPair])
-        let spectrum = MLXFFT.rfft(padded)  // (numFrames, fftSize/2 + 1)
-        let specNoDC = spectrum[0..., 1..<(fftSize / 2 + 1)]  // (numFrames, fftSize/2)
-        let powerSpectrum = abs(specNoDC) ** 2
-
-        // Apply mel filterbank: (numFrames, fftSize/2) @ (numMelBins, fftSize/2).T = (numFrames, numMelBins)
-        var melEnergies = matmul(powerSpectrum, cachedMelFilters.transposed())
-        melEnergies = MLX.maximum(melEnergies, MLXArray(Float.leastNormalMagnitude))
-
-        return log(melEnergies)
+        return melEnergies
     }
 
     /// Compute centered fbank for the embedding model.
-    /// - Parameter waveform: (samples,) float32 audio
-    /// - Returns: (1, numFrames, 80) centered features
-    public static func computeCentered(_ waveform: MLXArray) -> MLXArray {
+    /// - Parameter waveform: float32 audio
+    /// - Returns: flat (numFrames * 80) centered features
+    public static func computeCentered(_ waveform: [Float]) -> [Float] {
         let fb = compute(waveform)
-        let centered = fb - mean(fb, axis: 0, keepDims: true)
-        return expandedDimensions(centered, axis: 0)
+        let numFrames = fb.count / numMelBins
+        guard numFrames > 0 else { return [] }
+
+        // Compute per-feature mean
+        var means = [Float](repeating: 0, count: numMelBins)
+        for f in 0..<numFrames {
+            for m in 0..<numMelBins {
+                means[m] += fb[f * numMelBins + m]
+            }
+        }
+        let invN = 1.0 / Float(numFrames)
+        for m in 0..<numMelBins { means[m] *= invN }
+
+        // Subtract mean
+        var centered = fb
+        for f in 0..<numFrames {
+            for m in 0..<numMelBins {
+                centered[f * numMelBins + m] -= means[m]
+            }
+        }
+        return centered
     }
 
     // MARK: - Private
 
     /// Build Kaldi-compatible mel filterbank.
-    /// - Returns: (numMelBins, fftSize/2) filterbank matrix
+    /// Returns flat (numMelBins * fftSize/2) row-major.
     static func kaldiMelFilterbank(
         numMelBins: Int, fftSize: Int,
         sampleRate: Int, lowFreq: Float, highFreq: Float
-    ) -> MLXArray {
+    ) -> [Float] {
         let numFFTBins = fftSize / 2
 
         let lowMel = hzToMel(lowFreq)
         let highMel = hzToMel(highFreq)
 
-        // Linearly spaced mel points
         var melPoints = [Float](repeating: 0, count: numMelBins + 2)
         for i in 0..<(numMelBins + 2) {
             melPoints[i] = lowMel + Float(i) * (highMel - lowMel) / Float(numMelBins + 1)
@@ -116,8 +177,7 @@ public struct FBank {
             binPoints[i] = max(0, min(bin, numFFTBins - 1))
         }
 
-        // Build triangular filters
-        var filters = [[Float]](repeating: [Float](repeating: 0, count: numFFTBins), count: numMelBins)
+        var filters = [Float](repeating: 0, count: numMelBins * numFFTBins)
         for m in 0..<numMelBins {
             let fLeft = binPoints[m]
             let fCenter = binPoints[m + 1]
@@ -125,24 +185,23 @@ public struct FBank {
 
             if fCenter != fLeft {
                 for k in fLeft...fCenter {
-                    filters[m][k] = Float(k - fLeft) / Float(fCenter - fLeft)
+                    filters[m * numFFTBins + k] = Float(k - fLeft) / Float(fCenter - fLeft)
                 }
             }
             if fRight != fCenter {
                 for k in fCenter...fRight {
-                    filters[m][k] = Float(fRight - k) / Float(fRight - fCenter)
+                    filters[m * numFFTBins + k] = Float(fRight - k) / Float(fRight - fCenter)
                 }
             }
         }
-
-        return MLXArray(filters.flatMap { $0 }).reshaped([numMelBins, numFFTBins])
+        return filters
     }
 
     static func hzToMel(_ hz: Float) -> Float {
-        1127.0 * log(1.0 + hz / 700.0)
+        1127.0 * logf(1.0 + hz / 700.0)
     }
 
     static func melToHz(_ mel: Float) -> Float {
-        700.0 * (exp(mel / 1127.0) - 1.0)
+        700.0 * (expf(mel / 1127.0) - 1.0)
     }
 }

@@ -3,22 +3,19 @@ import PackageDescription
 
 let package = Package(
     name: "AxiiDiarization",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
         .library(name: "AxiiDiarization", targets: ["AxiiDiarization"]),
     ],
-    dependencies: [
-        .package(url: "https://github.com/ml-explore/mlx-swift.git", from: "0.21.0"),
-    ],
+    dependencies: [],
     targets: [
         .target(
             name: "AxiiDiarization",
-            dependencies: [
-                .product(name: "MLX", package: "mlx-swift"),
-                .product(name: "MLXNN", package: "mlx-swift"),
-                .product(name: "MLXFFT", package: "mlx-swift"),
-            ],
-            linkerSettings: [.linkedFramework("CoreML")]
+            dependencies: [],
+            linkerSettings: [
+                .linkedFramework("CoreML"),
+                .linkedFramework("Accelerate"),
+            ]
         ),
         .testTarget(
             name: "AxiiDiarizationTests",

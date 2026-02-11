@@ -3,8 +3,7 @@
 //   16kHz, 128 mel bins, 25ms frames, 10ms shift, Hann window,
 //   preemphasis 0.97, n_fft=512, power spectrum, normalize=NA (no normalization).
 
-@preconcurrency import MLX
-import MLXFFT
+import Accelerate
 import Foundation
 
 public struct NeMoFBank {
@@ -12,7 +11,7 @@ public struct NeMoFBank {
     public static let numMelBins: Int = 128
     private static let windowSizeMs: Float = 25.0
     private static let windowStrideMs: Float = 10.0
-    private static let preemphasis: Float = 0.97
+    private static let preemphasisCoeff: Float = 0.97
     private static let nFFT: Int = 512
     private static let logEps: Float = 5.96e-08
 
@@ -21,70 +20,132 @@ public struct NeMoFBank {
     private static let hopLength: Int = Int(Float(sampleRate) * windowStrideMs / 1000.0)  // 160
     private static let numFreqBins: Int = nFFT / 2 + 1  // 257 (includes DC)
 
-    private static let hannWindow: MLXArray = {
-        let n = MLXArray((0..<winLength).map { Float($0) })
-        return 0.5 * (1.0 - cos(2 * Float.pi * n / Float(winLength - 1)))
+    private static let hannWindow: [Float] = {
+        var w = [Float](repeating: 0, count: winLength)
+        vDSP_hann_window(&w, vDSP_Length(winLength), Int32(vDSP_HANN_NORM))
+        return w
     }()
 
-    private static let frameOffsets: MLXArray =
-        MLXArray((0..<winLength).map { Int32($0) })
+    /// FFT setup (reused across calls).
+    nonisolated(unsafe) private static let fftSetup: vDSP.FFT<DSPSplitComplex> = {
+        let log2n = vDSP_Length(log2(Float(nFFT)))
+        return vDSP.FFT(log2n: log2n, radix: .radix2, ofType: DSPSplitComplex.self)!
+    }()
 
     /// Mel filterbank loaded from NeMo reference (128, 257) transposed to (257, 128).
     /// Falls back to computed Slaney-normalized filterbank if file not found.
-    private static let melFilterbank: MLXArray = {
+    private static let melFilterbank: [Float] = {
         let path = "Models/nemo_mel_filterbank_128.npy"
-        if FileManager.default.fileExists(atPath: path),
-           let data = try? MLXArray.loadNpy(path: path) {
-            return data.transposed()
+        if let (data, shape) = loadNpyFloats(path: path), shape == [128, 257] {
+            // Transpose (128, 257) -> (257, 128)
+            var transposed = [Float](repeating: 0, count: 257 * 128)
+            for r in 0..<128 {
+                for c in 0..<257 {
+                    transposed[c * 128 + r] = data[r * 257 + c]
+                }
+            }
+            return transposed
         }
-        return computeMelFilterbank().transposed()
+        // Fallback: compute and transpose
+        let fb = computeMelFilterbank()  // flat (128 * 257) row-major
+        var transposed = [Float](repeating: 0, count: 257 * 128)
+        for r in 0..<128 {
+            for c in 0..<257 {
+                transposed[c * 128 + r] = fb[r * 257 + c]
+            }
+        }
+        return transposed
     }()
 
     /// Compute NeMo-compatible mel features from audio waveform.
-    /// - Parameter waveform: (samples,) float32 audio at 16kHz (unnormalized)
-    /// - Returns: (128, T) float32 log-mel features (NeMo layout: features-first, no normalization)
-    public static func compute(_ waveform: MLXArray) -> MLXArray {
-        // Center padding: reflect-pad by n_fft//2 on both sides (matching NeMo center=True STFT)
+    /// - Parameter waveform: float32 audio at 16kHz
+    /// - Returns: flat (128 * T) log-mel features (features-first, no normalization)
+    public static func compute(_ waveform: [Float]) -> [Float] {
+        // Center padding: reflect-pad by n_fft//2 on both sides
         let padAmount = nFFT / 2  // 256
-        let n = waveform.shape[0]
-        guard n > padAmount else {
-            return MLXArray.zeros([numMelBins, 0])
-        }
+        let n = waveform.count
+        guard n > padAmount else { return [] }
         let padded = reflectPad(waveform, left: padAmount, right: padAmount)
 
-        let numSamples = padded.shape[0]
+        let numSamples = padded.count
         let numFrames = (numSamples - winLength) / hopLength + 1
-        guard numFrames > 0 else {
-            return MLXArray.zeros([numMelBins, 0])
+        guard numFrames > 0 else { return [] }
+
+        // Extract frames, apply preemphasis + window, then FFT
+        // Allocate split-complex buffers for FFT
+        let halfN = nFFT / 2
+        var realBuf = [Float](repeating: 0, count: halfN)
+        var imagBuf = [Float](repeating: 0, count: halfN)
+
+        // Power spectrum output: (numFrames, 257) row-major
+        var powerSpec = [Float](repeating: 0, count: numFrames * numFreqBins)
+
+        for f in 0..<numFrames {
+            let start = f * hopLength
+
+            // Extract frame with preemphasis: y[n] = x[n] - 0.97*x[n-1]
+            var frame = [Float](repeating: 0, count: nFFT)
+            frame[0] = padded[start] - preemphasisCoeff * padded[start]
+            for i in 1..<winLength {
+                frame[i] = padded[start + i] - preemphasisCoeff * padded[start + i - 1]
+            }
+
+            // Apply Hann window (only first winLength samples, rest is zero-padding)
+            vDSP_vmul(frame, 1, hannWindow, 1, &frame, 1, vDSP_Length(winLength))
+
+            // FFT: real input -> split complex
+            realBuf.withUnsafeMutableBufferPointer { realPtr in
+                imagBuf.withUnsafeMutableBufferPointer { imagPtr in
+                    var splitComplex = DSPSplitComplex(
+                        realp: realPtr.baseAddress!, imagp: imagPtr.baseAddress!
+                    )
+                    frame.withUnsafeBufferPointer { framePtr in
+                        framePtr.baseAddress!.withMemoryRebound(
+                            to: DSPComplex.self, capacity: halfN
+                        ) { complexPtr in
+                            vDSP_ctoz(complexPtr, 2, &splitComplex, 1, vDSP_Length(halfN))
+                        }
+                    }
+                    fftSetup.forward(input: splitComplex, output: &splitComplex)
+
+                    // Power spectrum: |X[k]|^2
+                    // DC bin (k=0): real[0] is DC, imag[0] is Nyquist for packed format
+                    let dstOffset = f * numFreqBins
+                    powerSpec[dstOffset] = realPtr[0] * realPtr[0]  // DC
+                    for k in 1..<halfN {
+                        powerSpec[dstOffset + k] = realPtr[k] * realPtr[k] + imagPtr[k] * imagPtr[k]
+                    }
+                    powerSpec[dstOffset + halfN] = imagPtr[0] * imagPtr[0]  // Nyquist
+                }
+            }
         }
 
-        // Extract frames using stride tricks
-        let indices = MLXArray((0..<numFrames).map { Int32($0 * hopLength) })
-        let frameIndices = expandedDimensions(indices, axis: 1) + expandedDimensions(frameOffsets, axis: 0)
-        var frames = padded[frameIndices]  // (numFrames, winLength)
-
-        // Preemphasis: y[n] = x[n] - 0.97 * x[n-1], y[0] = x[0] - 0.97 * x[0]
-        let first = frames[0..., 0..<1]
-        let rest = frames[0..., 1...] - preemphasis * frames[0..., 0..<(winLength - 1)]
-        frames = concatenated([first - preemphasis * first, rest], axis: 1)
-
-        // Hann window + FFT -> magnitude spectrum
-        frames = frames * hannWindow
-        let fftPadded = MLX.padded(frames, widths: [0, [0, nFFT - winLength]] as [IntOrPair])
-        let spectrum = MLXFFT.rfft(fftPadded)  // (numFrames, 257) complex
-
-        // Power spectrum (magnitude^2), NeMo: mag_power=2.0
-        let powerSpec = abs(spectrum) ** 2  // (numFrames, 257)
-
         // Apply mel filterbank: (numFrames, 257) @ (257, 128) = (numFrames, 128)
-        let melSpec = matmul(powerSpec, melFilterbank)
+        var melSpec = [Float](repeating: 0, count: numFrames * numMelBins)
+        cblas_sgemm(
+            CblasRowMajor, CblasNoTrans, CblasNoTrans,
+            Int32(numFrames), Int32(numMelBins), Int32(numFreqBins),
+            1.0,
+            powerSpec, Int32(numFreqBins),
+            melFilterbank, Int32(numMelBins),
+            0.0,
+            &melSpec, Int32(numMelBins)
+        )
 
         // Log with guard: log(x + eps)
-        let logMel = log(melSpec + logEps)
+        for i in 0..<melSpec.count {
+            melSpec[i] = logf(melSpec[i] + logEps)
+        }
 
-        // Transpose to NeMo layout: (numFrames, 128) -> (128, numFrames)
-        // v2.1 uses normalize=NA, so no per-feature normalization
-        return logMel.transposed()
+        // Transpose: (numFrames, 128) -> (128, numFrames) features-first
+        var features = [Float](repeating: 0, count: numMelBins * numFrames)
+        for f in 0..<numFrames {
+            for m in 0..<numMelBins {
+                features[m * numFrames + f] = melSpec[f * numMelBins + m]
+            }
+        }
+
+        return features
     }
 
     /// Number of mel frames for a given audio sample count (with center padding).
@@ -96,23 +157,9 @@ public struct NeMoFBank {
 
     // MARK: - Private
 
-    /// Per-feature normalization matching NeMo normalize_batch("per_feature").
-    /// Input: (128, T), Output: (128, T) normalized.
-    private static func perFeatureNormalize(_ x: MLXArray) -> MLXArray {
-        // Mean per feature: (80, 1)
-        let featureMean = mean(x, axis: 1, keepDims: true)
-        let centered = x - featureMean
-        // Std with Bessel correction (N-1 denominator)
-        let numFrames = Float(x.shape[1])
-        let variance = mean(centered * centered, axis: 1, keepDims: true) * numFrames / (numFrames - 1.0)
-        let featureStd = sqrt(variance) + 1e-05  // NeMo CONSTANT
-        return centered / featureStd
-    }
-
     /// Compute mel filterbank matrix with Slaney normalization.
-    /// Matches librosa.filters.mel(norm='slaney') / NeMo defaults.
-    /// Returns: (128, 257) filterbank.
-    private static func computeMelFilterbank() -> MLXArray {
+    /// Returns flat (128 * 257) row-major filterbank.
+    private static func computeMelFilterbank() -> [Float] {
         let lowFreq: Float = 0.0
         let highFreq = Float(sampleRate) / 2.0
 
@@ -124,7 +171,7 @@ public struct NeMoFBank {
             melPoints[i] = lowMel + Float(i) * (highMel - lowMel) / Float(numMelBins + 1)
         }
 
-        var filters = [[Float]](repeating: [Float](repeating: 0, count: numFreqBins), count: numMelBins)
+        var filters = [Float](repeating: 0, count: numMelBins * numFreqBins)
         for m in 0..<numMelBins {
             let fLeft = melToHz(melPoints[m])
             let fCenter = melToHz(melPoints[m + 1])
@@ -132,103 +179,96 @@ public struct NeMoFBank {
 
             for k in 0..<numFreqBins {
                 let freq = Float(k) * Float(sampleRate) / Float(nFFT)
+                var val: Float = 0
                 if freq >= fLeft && freq <= fCenter && fCenter != fLeft {
-                    filters[m][k] = (freq - fLeft) / (fCenter - fLeft)
+                    val = (freq - fLeft) / (fCenter - fLeft)
                 } else if freq > fCenter && freq <= fRight && fRight != fCenter {
-                    filters[m][k] = (fRight - freq) / (fRight - fCenter)
+                    val = (fRight - freq) / (fRight - fCenter)
                 }
-            }
 
-            // Slaney normalization: divide by bandwidth (area normalization)
-            let bandwidth = fRight - fLeft
-            if bandwidth > 0 {
-                let norm = 2.0 / bandwidth
-                for k in 0..<numFreqBins {
-                    filters[m][k] *= norm
+                // Slaney normalization
+                let bandwidth = fRight - fLeft
+                if bandwidth > 0 {
+                    val *= 2.0 / bandwidth
                 }
+                filters[m * numFreqBins + k] = val
             }
         }
-
-        return MLXArray(filters.flatMap { $0 }).reshaped([numMelBins, numFreqBins])
+        return filters
     }
 
     private static func hzToMel(_ hz: Float) -> Float {
-        1127.0 * log(1.0 + hz / 700.0)
+        1127.0 * logf(1.0 + hz / 700.0)
     }
 
     private static func melToHz(_ mel: Float) -> Float {
-        700.0 * (exp(mel / 1127.0) - 1.0)
+        700.0 * (expf(mel / 1127.0) - 1.0)
     }
 
-    /// Reflect-pad a 1D array on both sides (matching torch.nn.functional.pad with mode='reflect').
+    /// Reflect-pad a 1D array on both sides.
     /// For [a,b,c,d,e] with left=2, right=2: result = [c,b, a,b,c,d,e, d,c]
-    private static func reflectPad(_ x: MLXArray, left: Int, right: Int) -> MLXArray {
-        // Left: take x[1..left] and reverse
-        let leftSlice = x[1..<(left + 1)]
-        var leftVals: [Float] = leftSlice.asArray(Float.self)
-        leftVals.reverse()
-        let leftPad = MLXArray(leftVals)
-
-        // Right: take x[(n-1-right)..<(n-1)] and reverse
-        let n = x.shape[0]
-        let rightSlice = x[(n - 1 - right)..<(n - 1)]
-        var rightVals: [Float] = rightSlice.asArray(Float.self)
-        rightVals.reverse()
-        let rightPad = MLXArray(rightVals)
-
-        return concatenated([leftPad, x, rightPad], axis: 0)
+    private static func reflectPad(_ x: [Float], left: Int, right: Int) -> [Float] {
+        let n = x.count
+        var result = [Float](repeating: 0, count: left + n + right)
+        // Left pad: x[1..left] reversed
+        for i in 0..<left {
+            result[i] = x[left - i]
+        }
+        // Center
+        result.withUnsafeMutableBufferPointer { dst in
+            x.withUnsafeBufferPointer { src in
+                dst.baseAddress!.advanced(by: left)
+                    .update(from: src.baseAddress!, count: n)
+            }
+        }
+        // Right pad: x[(n-2)..(n-1-right)] reversed
+        for i in 0..<right {
+            result[left + n + i] = x[n - 2 - i]
+        }
+        return result
     }
 }
 
-// MARK: - MLXArray NPY loading
+// MARK: - NPY Loading
 
-extension MLXArray {
-    /// Load a NumPy .npy file into an MLXArray.
-    static func loadNpy(path: String) throws -> MLXArray {
-        let url = URL(fileURLWithPath: path)
-        let data = try Data(contentsOf: url)
-
-        // Parse .npy header
-        guard data.count > 10,
-              data[0] == 0x93, data[1] == 0x4E, data[2] == 0x55,
-              data[3] == 0x4D, data[4] == 0x50, data[5] == 0x59 else {
-            throw NSError(domain: "NeMoFBank", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "Not a .npy file"])
-        }
-
-        let headerLen: Int
-        if data[6] == 1 {  // Version 1.0
-            headerLen = Int(data[8]) | (Int(data[9]) << 8)
-        } else {  // Version 2.0+
-            headerLen = Int(data[8]) | (Int(data[9]) << 8) |
-                        (Int(data[10]) << 16) | (Int(data[11]) << 24)
-        }
-
-        let headerStart = data[6] == 1 ? 10 : 12
-        let headerData = data[headerStart..<(headerStart + headerLen)]
-        let header = String(data: headerData, encoding: .ascii) ?? ""
-
-        // Parse shape from header
-        let shape = parseNpyShape(header)
-        let dataStart = headerStart + headerLen
-
-        // Assume float32
-        let floatData = data[dataStart...]
-        let count = floatData.count / MemoryLayout<Float>.size
-        let floats = floatData.withUnsafeBytes { ptr in
-            Array(ptr.bindMemory(to: Float.self).prefix(count))
-        }
-
-        return MLXArray(floats).reshaped(shape.map { Int($0) })
+/// Load a NumPy .npy float32 file.
+func loadNpyFloats(path: String) -> (data: [Float], shape: [Int])? {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+          data.count > 10,
+          data[0] == 0x93, data[1] == 0x4E, data[2] == 0x55,
+          data[3] == 0x4D, data[4] == 0x50, data[5] == 0x59 else {
+        return nil
     }
 
-    private static func parseNpyShape(_ header: String) -> [Int32] {
-        guard let shapeStart = header.range(of: "'shape': ("),
-              let shapeEnd = header.range(of: ")", range: shapeStart.upperBound..<header.endIndex)
-        else { return [Int32(0)] }
-
-        let shapeStr = header[shapeStart.upperBound..<shapeEnd.lowerBound]
-        return shapeStr.split(separator: ",")
-            .compactMap { Int32($0.trimmingCharacters(in: .whitespaces)) }
+    let headerLen: Int
+    let headerStart: Int
+    if data[6] == 1 {  // Version 1.0
+        headerLen = Int(data[8]) | (Int(data[9]) << 8)
+        headerStart = 10
+    } else {  // Version 2.0+
+        headerLen = Int(data[8]) | (Int(data[9]) << 8) |
+                    (Int(data[10]) << 16) | (Int(data[11]) << 24)
+        headerStart = 12
     }
+
+    let headerData = data[headerStart..<(headerStart + headerLen)]
+    let header = String(data: headerData, encoding: .ascii) ?? ""
+
+    // Parse shape
+    guard let shapeStart = header.range(of: "'shape': ("),
+          let shapeEnd = header.range(of: ")", range: shapeStart.upperBound..<header.endIndex)
+    else { return nil }
+
+    let shapeStr = header[shapeStart.upperBound..<shapeEnd.lowerBound]
+    let shape = shapeStr.split(separator: ",")
+        .compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+
+    let dataStart = headerStart + headerLen
+    let floatData = data[dataStart...]
+    let count = floatData.count / MemoryLayout<Float>.size
+    let floats = floatData.withUnsafeBytes { ptr in
+        Array(ptr.bindMemory(to: Float.self).prefix(count))
+    }
+
+    return (floats, shape)
 }

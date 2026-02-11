@@ -36,16 +36,9 @@ public class DiarizationSession: @unchecked Sendable {
         }
 
         // Segment new windows only
-        let newChunks: [ChunkData]
-        if pipeline.sortformerModel != nil {
-            newChunks = pipeline.segmentChunksSortformer(
-                audio: audioBuffer, startOffset: nextWindowOffset
-            )
-        } else {
-            newChunks = pipeline.segmentChunksPyanNet(
-                audio: audioBuffer, startOffset: nextWindowOffset
-            )
-        }
+        let newChunks = pipeline.segmentChunksSortformer(
+            audio: audioBuffer, startOffset: nextWindowOffset
+        )
 
         guard !newChunks.isEmpty else {
             return buildCurrentResult()
