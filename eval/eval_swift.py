@@ -52,12 +52,24 @@ def load_rttm(rttm_path: Path) -> list[Segment]:
 
 def run_swift(wav_path: Path,
               emb_model: str | None = None,
-              window_duration: float | None = None) -> list[Segment]:
+              window_duration: float | None = None,
+              min_active_ratio: float | None = None,
+              clustering_threshold: float | None = None,
+              min_emb_padding: float | None = None,
+              min_cluster_size: int | None = None) -> list[Segment]:
     cmd = [CLI, "run", str(wav_path),
            "--sortformer-model", SORTFORMER_MODEL,
            "--emb-model", emb_model or EMB_MODEL]
     if window_duration is not None:
         cmd += ["--window-duration", str(window_duration)]
+    if min_active_ratio is not None:
+        cmd += ["--min-active-ratio", str(min_active_ratio)]
+    if clustering_threshold is not None:
+        cmd += ["--clustering-threshold", str(clustering_threshold)]
+    if min_emb_padding is not None:
+        cmd += ["--min-emb-padding", str(min_emb_padding)]
+    if min_cluster_size is not None:
+        cmd += ["--min-cluster-size", str(min_cluster_size)]
     result = subprocess.run(
         cmd, capture_output=True, text=True, timeout=600,
     )
@@ -230,6 +242,14 @@ def main():
                         help="Path to CoreML embedding model (.mlpackage)")
     parser.add_argument("--window-duration", type=float, default=None,
                         help="Sliding window duration in seconds (default: 30)")
+    parser.add_argument("--min-active-ratio", type=float, default=None,
+                        help="Min speaker activity ratio (default: 0.2)")
+    parser.add_argument("--clustering-threshold", type=float, default=None,
+                        help="Clustering cosine distance threshold (default: 0.5)")
+    parser.add_argument("--min-emb-padding", type=float, default=None,
+                        help="Min embedding audio padding in seconds (default: 0.5)")
+    parser.add_argument("--min-cluster-size", type=int, default=None,
+                        help="Min embeddings per cluster; smaller absorbed (default: 1)")
     parser.add_argument("--save-baseline", action="store_true",
                         help="Save current results as the baseline for future comparison")
     args = parser.parse_args()
@@ -262,7 +282,11 @@ def main():
 
         hyp_segments = run_swift(wav_path,
                                   emb_model=args.emb_model,
-                                  window_duration=args.window_duration)
+                                  window_duration=args.window_duration,
+                                  min_active_ratio=args.min_active_ratio,
+                                  clustering_threshold=args.clustering_threshold,
+                                  min_emb_padding=args.min_emb_padding,
+                                  min_cluster_size=args.min_cluster_size)
         gt_segments = load_rttm(rttm_path)
 
         gt_speakers = len(set(s.speaker for s in gt_segments))
